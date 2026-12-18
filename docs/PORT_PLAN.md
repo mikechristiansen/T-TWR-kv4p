@@ -101,3 +101,17 @@ Size: ~5.8k lines of firmware headers. Upstream has since moved on (FW 18 releas
 - OLED: TX box while keyed with the bar showing time-out used; RX/idle follows the radio's SQ line in standalone.
 - Left alone: the host-mode TX path, `HOST_STATE_TX_ALLOWED`, and the app's own gating are unchanged. Station ID / callsign announcements are **not** implemented for local TX.
 - To verify on hardware: mic level/deviation through the radio's mic input, speaker audio level and squelch tail, no thump when the route flips, PTT release timing, behaviour when an app connects/disconnects mid-RX and mid-TX.
+
+## Bring-up log (first hardware, 2026-12-18)
+
+- **Root cause of "radio not found" + vanishing USB port:** `S3AdcStream::readBytes()` retried forever on
+  `ESP_ERR_INVALID_STATE`. In IDF 4.4 that is returned on every read after the DMA ring overflows (which happens
+  during the ~20 s setup, with nobody reading), so `loop()` hung in `rxAudioLoop()` and the task watchdog rebooted
+  the board every ~10 s. Fixed: restart the ADC driver and return. The radio itself answered `+DMOCONNECT:0` all along.
+- Radio UART pins, 9600 baud and the AT handshake are confirmed good on Rev2.1.
+- **Flashing:** esptool's auto-reset into the bootloader does not work with this firmware; entering download mode by
+  hand (hold BOOT while plugging in) does. A 3 s BOOT hold at runtime (`ttwrRecoveryTask`) is meant to do it in software
+  but did not work while the loop was hung; retest now that the loop runs.
+- A bad USB cable looked exactly like a firmware fault at first. Try another cable before debugging.
+- Bring-up aids left in: `TTWR_GATE` setup bisect (`-DTTWR_GATE=n`), OLED diagnostics on the "RADIO NOT FOUND" screen
+  (setup stage, handshakes, UART bytes, loop step), and the `ttwr-usbmin` env (bare USB-CDC sketch).

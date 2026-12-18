@@ -349,7 +349,7 @@ bool radioConfigChanged() {
 
 void drainRadioSerial() {
   while (Serial2.available()) {
-    Serial2.read();
+    diagNoteRadioByte((uint8_t)Serial2.read());
   }
 }
 
@@ -594,6 +594,7 @@ static bool installTxDriverForKey() {
 #endif
   if (!txInstalled) {
     initI2SRx();
+  ttwrStage = 6;
   }
   return txInstalled;
 }
@@ -723,13 +724,29 @@ void earlyRadioPinsSetup() {
   sa818PowerUpMs = millis();
 }
 
+
+#ifndef TTWR_GATE
+#define TTWR_GATE -1
+#endif
+// Bring-up bisect: with -DTTWR_GATE=n, setup() parks at gate n printing "gate n".
+#define TTWR_GATE_POINT(n) do { if (TTWR_GATE == (n)) { for (;;) { Serial.printf("gate %d\n", (n)); delay(500); } } } while (0)
+
 void setup() {
+#if TTWR_GATE == 0
+  Serial.begin(115200);
+  TTWR_GATE_POINT(0);
+#endif
   // Pins first: resetDiagnosticsBegin() writes NVS and scans the core dump,
   // and PTT must not float meanwhile.
+#ifdef BOARD_TTWR_REV21
+  ttwrRecoveryBegin();
+#endif
   boardSetup();
+  ttwrStage = 1;
   earlyRadioPinsSetup();
   resetDiagnosticsBegin();
   loadPersistedRadioState();
+  ttwrStage = 2;
   // Communication with Android via USB cable
   Serial.setRxBufferSize(USB_BUFFER_SIZE);
   Serial.setTxBufferSize(USB_BUFFER_SIZE);
@@ -743,6 +760,8 @@ void setup() {
   Serial.println("Use `logcat` or a kv4p decoder to view readable logs.");
   Serial.println("More info: https://github.com/VanceVagell/kv4p-ht/blob/main/microcontroller-src/kv4p_ht_esp32_wroom_32/readme.md");
   printResetDiagnostics(Serial);
+  ttwrStage = 3;
+  TTWR_GATE_POINT(1);
 #ifdef KV4P_BENCH_NO_RF
   Serial.println("BENCH BUILD: the radio module is never keyed (KV4P_BENCH_NO_RF). Not for use.");
 #endif
@@ -769,6 +788,8 @@ void setup() {
   esp_task_wdt_init(10, true);  // Reboot if locked up for a bit
   esp_task_wdt_add(NULL);       // Add the current task to WDT watch
   buttonsSetup();
+  ttwrStage = 4;
+  TTWR_GATE_POINT(2);
   // Set up radio module defaults (PTT and power-down: earlyRadioPinsSetup())
   pinMode(hw.pins.pinSq, INPUT);
   if (hw.features.hasHL && hw.pins.pinHl >= 0) {
@@ -778,24 +799,32 @@ void setup() {
   // Communication with DRA818V radio module via GPIO pins
   Serial2.begin(9600, SERIAL_8N1, hw.pins.pinRfModuleRxd, hw.pins.pinRfModuleTxd);
   Serial2.setTimeout(10);  // Very short so we don't tie up rx audio while reading from radio module (responses are tiny so this is ok)
+  ttwrStage = 5;
   //
   debugSetup();
   // Begin in STOPPED mode
   squelched = true;
   setMode(MODE_STOPPED);
+  TTWR_GATE_POINT(3);
   initI2SRx();
+  TTWR_GATE_POINT(4);
   ledSetup();
 #ifdef BOARD_TTWR_REV21
   ttwrUiBegin();
   ttwrInputBegin();
+  ttwrStage = 7;
 #endif
+  TTWR_GATE_POINT(5);
   initRadio((desiredState.flags & HOST_STATE_HIGH_POWER) != 0);
+  ttwrStage = 8;
+  TTWR_GATE_POINT(6);
   if (radioModuleStatus == RADIO_MODULE_FOUND) {
     reconcileDesiredState(false);
   }
   setupDoneMs = millis();
   sendHello(protocolUsbSession, FIRMWARE_VER, radioModuleStatus, hw.rfModuleType, moduleMinRadioFreq(), moduleMaxRadioFreq(), getFirmwareFeatures(), currentDeviceState(protocolUsbSession.flags));
   sendResetDiagnostics(Serial);
+  ttwrStage = 100;
   _LOGI("Setup is finished");
 }
 
@@ -833,12 +862,14 @@ bool sa818Handshake(uint32_t timeoutMs) {
   drainRadioSerial();
   Serial2.print("AT+DMOCONNECT\r\n");
   radioBootInfo.handshakes++;
+  ttwrDiagHs = radioBootInfo.handshakes;
   char line[32];
   size_t len = 0;
   uint32_t start = millis();
   while ((uint32_t)(millis() - start) < timeoutMs) {
     while (Serial2.available()) {
       char c = (char)Serial2.read();
+      diagNoteRadioByte((uint8_t)c);
       if (c == '\r') {
         continue;
       }
@@ -1454,6 +1485,12 @@ void ttwrUiLoop() {
   s.volume = hw.volume;
   s.squelch = desiredState.squelch;
   s.ctcssTx = desiredState.ctcss_tx;
+  ttwrDiagFound = radioBootInfo.found; ttwrDiagLost = radioBootInfo.lostCount; ttwrDiagErr = lastDeviceStateError; ttwrDiagProbes = sa818Probes;
+  s.diagHandshakes = radioBootInfo.handshakes;
+  s.diagRxBytes = diagRadioRxBytes;
+  for (int i = 0; i < 6; i++) s.diagLast[i] = diagRadioLast[i];
+  s.diagPd = digitalRead(hw.pins.pinPd);
+  s.diagRxLevel = digitalRead(hw.pins.pinRfModuleRxd);
   s.remote = ttwrHostConnected();
   s.overlay = (int32_t)(millis() - ttwrOverlayUntilMs) < 0;
   if (s.overlay) ttwrFormatOverlay(s.overlayText, sizeof(s.overlayText));
@@ -1465,22 +1502,38 @@ void ttwrUiLoop() {
 
 void loop() {
   resetDiagnosticsUpdate(mode == MODE_TX, (desiredState.flags & HOST_STATE_HIGH_POWER) != 0, millis() - txStartTime);
+  ttwrLoopStage = 1;
   squelchLoop();
+  ttwrLoopStage = 2;
   debugLoop();
+  ttwrLoopStage = 3;
   ledLoop();
+  ttwrLoopStage = 4;
   buttonsLoop();
+  ttwrLoopStage = 5;
   protocolLoop();
+  ttwrLoopStage = 6;
   bluetoothLoop();
+  ttwrLoopStage = 7;
   bleKissLoop();
+  ttwrLoopStage = 8;
   rxAudioLoop();
+  ttwrLoopStage = 9;
   ax25TxLoop();
+  ttwrLoopStage = 10;
   txAudioLoop();
+  ttwrLoopStage = 11;
   txKeyRetryLoop();
+  ttwrLoopStage = 12;
   rssiLoop();
+  ttwrLoopStage = 13;
   radioModuleProbeLoop();
+  ttwrLoopStage = 14;
   deviceStateLoop();
+  ttwrLoopStage = 15;
 #ifdef BOARD_TTWR_REV21
   ttwrControlsLoop();
+  ttwrLoopStage = 16;
   ttwrUiLoop();
 #endif
 }

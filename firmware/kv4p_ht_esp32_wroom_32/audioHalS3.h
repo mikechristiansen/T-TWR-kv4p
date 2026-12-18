@@ -35,6 +35,7 @@ public:
   // Returns false (with nothing left running) if the driver could not start.
   bool begin(const Config &cfg) {
     if (running) return true;
+    savedCfg = cfg;
     int channel = gpioToAdc1Channel(cfg.pin);
     if (channel < 0) return false;
     adc_digi_init_config_t init = {};
@@ -90,9 +91,13 @@ public:
       uint32_t bytes = 0;
       esp_err_t r = adc_digi_read_bytes(raw, chunk * sizeof(adc_digi_output_data_t), &bytes, READ_TIMEOUT_MS);
       if (r == ESP_ERR_INVALID_STATE) {
-        // The ring overflowed (loop was blocked too long): drop it and carry on.
+        // The ring overflowed (nobody read it, e.g. during setup). IDF 4.4 reports this on every
+        // later read until the driver is restarted, so a plain retry spins forever and trips
+        // the watchdog: restart the driver, drop what we have, and return what we got.
         overruns++;
-        continue;
+        end();
+        begin(savedCfg);
+        break;
       }
       if (r != ESP_OK && r != ESP_ERR_TIMEOUT) break;
       const adc_digi_output_data_t *p = reinterpret_cast<const adc_digi_output_data_t *>(raw);
@@ -105,6 +110,7 @@ public:
     return got * sizeof(int16_t);
   }
 
+  Config savedCfg;
   uint32_t overrunCount() const { return overruns; }
 
 private:

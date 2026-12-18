@@ -44,6 +44,11 @@ struct TtwrUiSnapshot {
   bool remote = false;          // a host app is connected: local tuning is locked
   bool overlay = false;         // show the local-control line (recent front-panel input)
   char overlayText[22] = {};
+  // Radio-not-found diagnostics (bring-up)
+  uint16_t diagHandshakes = 0;
+  uint16_t diagRxBytes = 0;     // bytes ever seen from the radio UART
+  uint8_t diagLast[6] = {};     // last bytes seen
+  uint8_t diagPd = 0, diagRxLevel = 0;
 };
 
 static TtwrUiSnapshot ttwrUiShared;
@@ -79,7 +84,15 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
 
   if (!s.radioOk) {
     ttwrOled.setFont(u8g2_font_8x13B_tf);
-    ttwrOled.drawStr(8, 38, "RADIO NOT FOUND");
+    ttwrOled.drawStr(8, 28, "RADIO NOT FOUND");
+    ttwrOled.setFont(u8g2_font_5x7_tf);
+    char d[28];
+    snprintf(d, sizeof(d), "st%u hs%u rx%u pd%d r%d", (unsigned)ttwrStage, (unsigned)ttwrDiagHs, (unsigned)diagRadioRxBytes, digitalRead(TTWR_PIN_PD), digitalRead(TTWR_PIN_RF_RXD));
+    ttwrOled.drawStr(0, 42, d);
+    snprintf(d, sizeof(d), "%02X %02X %02X %02X %02X %02X", diagRadioLast[0], diagRadioLast[1], diagRadioLast[2], diagRadioLast[3], diagRadioLast[4], diagRadioLast[5]);
+    ttwrOled.drawStr(0, 52, d);
+    snprintf(d, sizeof(d), "lp%u f%u lost%u err%u pr%u", (unsigned)ttwrLoopStage, (unsigned)ttwrDiagFound, (unsigned)ttwrDiagLost, (unsigned)ttwrDiagErr, (unsigned)ttwrDiagProbes);
+    ttwrOled.drawStr(0, 62, d);
     ttwrOled.sendBuffer();
     return;
   }

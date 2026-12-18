@@ -57,6 +57,41 @@ static inline bool ttwrI2cProbe(uint8_t addr) {
   return Wire.endTransmission() == 0;
 }
 
+
+// ---- Bring-up diagnostics, readable by the OLED task while setup() is still running ----
+static volatile uint8_t  ttwrStage = 0;          // setup() progress
+static volatile uint8_t  ttwrLoopStage = 0;       // last loop() step started (0 = loop never ran)
+static volatile uint16_t ttwrDiagHs = 0;
+static volatile uint8_t  ttwrDiagFound = 0, ttwrDiagLost = 0, ttwrDiagErr = 0, ttwrDiagProbes = 0;         // radio handshakes attempted
+static volatile uint16_t diagRadioRxBytes = 0;   // bytes ever received from the radio UART
+static volatile uint8_t  diagRadioLast[6] = {};  // last of them
+static inline void diagNoteRadioByte(uint8_t c) {
+  diagRadioRxBytes = diagRadioRxBytes + 1;
+  for (int i = 0; i < 5; i++) diagRadioLast[i] = diagRadioLast[i + 1];
+  diagRadioLast[5] = c;
+}
+
+// ---- Recovery: hold the BOOT/DOWN button (GPIO0) ~3 s at any time to reboot into the
+// ROM download mode, without needing to replug or reach a reset button. Runs in its own
+// task, started first thing in setup(), so it works even if later init hangs or USB dies.
+#include <soc/rtc_cntl_reg.h>
+#include <esp_system.h>
+static void ttwrRecoveryTask(void *) {
+  pinMode(0, INPUT_PULLUP);
+  uint32_t heldMs = 0;
+  for (;;) {
+    heldMs = (digitalRead(0) == LOW) ? heldMs + 50 : 0;
+    if (heldMs >= 3000) {
+      REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+      esp_restart();
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+static inline void ttwrRecoveryBegin() {
+  xTaskCreate(ttwrRecoveryTask, "ttwrRecov", 2048, nullptr, 1, nullptr);
+}
+
 // Call first in setup(), before earlyRadioPinsSetup(). Does not touch audio.
 static inline void ttwrBoardInit() {
   // Keep the radio off the air and in RX until the firmware takes over.
