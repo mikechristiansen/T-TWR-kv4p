@@ -36,6 +36,10 @@ uint32_t ledPulseUntil = 0;
 bool ledPulseBuiltinOn = false;
 
 void neopixelColor(const RGBColor &c, uint8_t bright = 255) {
+#ifdef BOARD_TTWR_REV21
+  (void)c; (void)bright;   // the T-TWR pixel is owned by ttwrUiPixel() (uiTtwr.h); two writers would fight
+  return;
+#endif
   uint8_t red = (uint16_t(c.red) * bright + 128) >> 8;
   uint8_t green = (uint16_t(c.green) * bright + 128) >> 8;
   uint8_t blue = (uint16_t(c.blue) * bright + 128) >> 8;
@@ -74,6 +78,9 @@ static inline void ledDigitalWrite(uint8_t level) {
 
 void inline showLEDs() {
   // When to actually act?
+#ifdef BOARD_TTWR_REV21
+  return;
+#endif
   static uint32_t next_time = 0;
   const static uint32_t update_every = 50;    // in milliseconds
   uint32_t now = millis();

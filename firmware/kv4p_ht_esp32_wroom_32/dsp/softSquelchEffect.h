@@ -75,6 +75,9 @@ public:
       dbgMeanSq += (zcrAlpha * 0.4f) * (xr * xr - dbgMeanSq);
     }
     if (hardwareSquelched) {
+      // The radio's own squelch is closed: report the soft decision closed too. Otherwise it stays
+      // latched at its last value (e.g. open after a received signal) and nothing ever clears it.
+      if (softSqOpen) setSoftSqOpen(false);
       return input;
     }
 

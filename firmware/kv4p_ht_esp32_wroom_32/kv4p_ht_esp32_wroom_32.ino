@@ -340,6 +340,7 @@ static inline bool powerConfigChanged() {
 }
 #else
 static inline uint8_t sa818GroupLead(uint8_t bw) { return bw; }
+static inline uint8_t ttwrRadioVolume() { return hw.volume; }
 static inline uint8_t sa818HwSquelch() { return 0; }
 static inline uint8_t sa818HwRxCtcss() { return 0; }
 static inline bool powerConfigChanged() { return false; }
@@ -1500,6 +1501,26 @@ static void ttwrConExec(char *line) {
     Serial.printf("rx gain -> %.1f\r\n", gain.volume());
     return;
   }
+  if (cmd && !strcmp(cmd, "i2c")) {
+    // Bus scan on the shared SDA/SCL (OLED, PMU, ...). Debug only: it can briefly collide with the UI task's transfers.
+    Serial.printf("i2c scan SDA=%d SCL=%d\r\n", TTWR_PIN_I2C_SDA, TTWR_PIN_I2C_SCL);
+    int n = 0;
+    for (uint8_t a = 1; a < 127; a++) {
+      if (!ttwrI2cProbe(a)) continue;
+      n++;
+      Serial.printf("  0x%02X", a);
+      if (a == 0x76 || a == 0x77) {   // BMx280 chip id register 0xD0: 0x60 BME280, 0x58 BMP280
+        Wire.beginTransmission(a); Wire.write(0xD0);
+        if (Wire.endTransmission(false) == 0 && Wire.requestFrom((int)a, 1) == 1) {
+          uint8_t id = Wire.read();
+          Serial.printf("  chip id 0x%02X (%s)", id, id == 0x60 ? "BME280" : id == 0x58 ? "BMP280" : "unknown");
+        }
+      }
+      Serial.print("\r\n");
+    }
+    Serial.printf("%d device(s)\r\n", n);
+    return;
+  }
   if (cmd && !strcmp(cmd, "at") && arg) {
     // Raw SA868 AT command, e.g. "at AT+DMOSETVOLUME=3". Debug only: the library's own state is not updated.
     while (RadioSerial.available()) RadioSerial.read();
@@ -1512,7 +1533,7 @@ static void ttwrConExec(char *line) {
   }
   if (cmd == nullptr) return;
   if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) {
-    Serial.print("commands: status | level | rxgain <x> | postgain <x> | at <AT cmd> | route auto|host|std | aldo3 0|1 | tone <hz>|off | txgain <0.1-2> | dl | reboot\r\n");
+    Serial.print("commands: status | level | rxgain <x> | postgain <x> | at <AT cmd> | i2c | route auto|host|std | aldo3 0|1 | tone <hz>|off | txgain <0.1-2> | dl | reboot\r\n");
   } else if (!strcmp(cmd, "status")) {
     ttwrConStatus();
   } else if (!strcmp(cmd, "route") && arg) {

@@ -151,6 +151,31 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
   ttwrOled.sendBuffer();
 }
 
+// Status pixel (GPIO42, WS2812-type). Brightness is kept low: at full scale it is blinding.
+#ifndef TTWR_PIXEL_LEVEL
+#define TTWR_PIXEL_LEVEL 24            // 0..255 peak channel value for "active" colours
+#endif
+#define TTWR_PIXEL_IDLE 3              // dim indicator for idle-with-link
+
+// Priority: radio missing (red blink) > TX (red) > low battery (amber blink) > RX signal (green) >
+// key lock (purple) > link up (dim blue) > off.
+static void ttwrUiPixel(const TtwrUiSnapshot &s, int battPct, bool charging, uint32_t now) {
+  static uint32_t last = 0xFFFFFFFF;
+  const uint8_t L = TTWR_PIXEL_LEVEL;
+  bool blink = (now / 500) & 1;
+  uint8_t r = 0, g = 0, b = 0;
+  if (!s.radioOk) { if (blink) r = L; }
+  else if (s.mode == UI_TX || s.localTx) { r = L; }
+  else if (battPct >= 0 && battPct < 15 && !charging) { if (blink) { r = L; g = L / 2; } }
+  else if (s.mode == UI_RX && s.squelchOpen) { g = L; }
+  else if (s.keyLock) { r = L / 2; b = L / 2; }
+  else if (s.link != UI_LINK_NONE) { b = TTWR_PIXEL_IDLE; }
+  uint32_t packed = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+  if (packed == last) return;           // only touch the RMT when the colour changes
+  last = packed;
+  neopixelWrite(TTWR_PIN_PIXELS, r, g, b);
+}
+
 static void ttwrUiTaskFn(void *) {
   Serial2.begin(9600, SERIAL_8N1, TTWR_PIN_GNSS_RX, TTWR_PIN_GNSS_TX);
   uint32_t lastDraw = 0, lastBatt = 0;
@@ -173,6 +198,7 @@ static void ttwrUiTaskFn(void *) {
       portENTER_CRITICAL(&ttwrUiMux);
       s = ttwrUiShared;
       portEXIT_CRITICAL(&ttwrUiMux);
+      ttwrUiPixel(s, battPct, charging, now);
       bool fix = ttwrGps.location.isValid() && ttwrGps.location.age() < 5000;
       ttwrUiRender(s, battPct, charging, fix, (int)ttwrGps.satellites.value());
     }
