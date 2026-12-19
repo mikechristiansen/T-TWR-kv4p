@@ -67,6 +67,11 @@ uint8_t calcBreath(uint32_t now, uint32_t breath_every, uint8_t min, uint8_t max
   return ((bright * amplitude) / 255) + min;
 }
 
+// The T-TWR has no discrete LED (pin -1): writing it floods the log with gpio errors.
+static inline void ledDigitalWrite(uint8_t level) {
+  if (hw.pins.pinLed >= 0) digitalWrite(hw.pins.pinLed, level);
+}
+
 void inline showLEDs() {
   // When to actually act?
   static uint32_t next_time = 0;
@@ -77,17 +82,17 @@ void inline showLEDs() {
   if (now >= next_time) {
     next_time = now + update_every;
     if ((int32_t)(ledPulseUntil - now) > 0) {
-      digitalWrite(hw.pins.pinLed, ledPulseBuiltinOn ? HIGH : LOW);
+      ledDigitalWrite(ledPulseBuiltinOn ? HIGH : LOW);
       neopixelColor(ledPulseColor);
       return;
     }
     switch (mode) {
       case MODE_STOPPED:
-        digitalWrite(hw.pins.pinLed, LOW);
+        ledDigitalWrite(LOW);
         neopixelColor(hw.stoppedColor);
         break;
       case MODE_RX:
-        digitalWrite(hw.pins.pinLed, LOW);
+        ledDigitalWrite(LOW);
         if (squelched) {
           neopixelColor(COLOR_RX_SQL_CLOSED, calcBreath(now, 2000, 32, 255));
         } else {
@@ -95,7 +100,7 @@ void inline showLEDs() {
         }
         break;
       case MODE_TX:
-        digitalWrite(hw.pins.pinLed, HIGH);
+        ledDigitalWrite(HIGH);
         neopixelColor(COLOR_TX);
         break;
     }
@@ -104,8 +109,8 @@ void inline showLEDs() {
 
 void inline ledSetup() {
   // Debug LED
-  pinMode(hw.pins.pinLed, OUTPUT);
-  digitalWrite(hw.pins.pinLed, LOW);
+  if (hw.pins.pinLed >= 0) pinMode(hw.pins.pinLed, OUTPUT);
+  ledDigitalWrite(LOW);
   showLEDs();
 }
 

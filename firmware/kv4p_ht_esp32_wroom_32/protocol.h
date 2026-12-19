@@ -344,7 +344,17 @@ void sendKv4pVendorFrame(Stream &out, uint8_t kv4pCommand, const uint8_t *payloa
   writer.end();
 }
 
+#ifdef BOARD_TTWR_REV21
+bool ttwrUsbHostActive();
+#endif
 void inline sendKv4pVendorFrame(uint8_t kv4pCommand, const uint8_t *payload, size_t len) {
+#ifdef BOARD_TTWR_REV21
+  // No USB app talking to us: show debug lines as plain text for a terminal.
+  if (kv4pCommand >= COMMAND_DEBUG_INFO && kv4pCommand <= COMMAND_DEBUG_TRACE && !ttwrUsbHostActive()) {
+    if (payload != NULL && len > 0) Serial.write(payload, len);
+    Serial.write("\r\n");
+  } else
+#endif
   sendKv4pVendorFrame(Serial, kv4pCommand, payload, len);
   if (protocolHasBtSession()) {
     sendKv4pVendorFrame(*protocolBtSession.stream, kv4pCommand, payload, len);
@@ -433,6 +443,13 @@ typedef void (*CommandCallback)(ProtocolSession &session, RcvCommand command, ui
 typedef void (*Ax25Callback)(uint8_t *ax25, size_t ax25_len);
 typedef void (*KissParameterCallback)(uint8_t command, uint8_t value);
 
+#ifdef BOARD_TTWR_REV21
+// T-TWR text console on the USB port (see kv4p_ht_esp32_wroom_32.ino): a printable ASCII byte
+// at the start of a frame cannot be KISS (a command byte is < 0x20), so it is a typed character.
+void ttwrConsoleByte(uint8_t b);
+bool ttwrUsbHostActive();
+#endif
+
 class KissParser {
 public:
   KissParser(ProtocolSession &session, CommandCallback callback, Ax25Callback ax25Callback,
@@ -448,6 +465,13 @@ public:
     Stream &serial = *_session.stream;
     while (serial.available() > 0) {
       uint8_t b = serial.read();
+#ifdef BOARD_TTWR_REV21
+      if (&_session == &protocolUsbSession && _frameLen == 0 && !_escape
+          && ((b >= 0x20 && b < 0x7F) || b == '\r' || b == '\n')) {
+        ttwrConsoleByte(b);
+        continue;
+      }
+#endif
       if (processByte(b)) {
         return;
       }

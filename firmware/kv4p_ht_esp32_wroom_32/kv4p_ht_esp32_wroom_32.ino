@@ -80,8 +80,8 @@ Kv4pBleKissStream::Config bleKissConfig() {
   return cfg;
 }
 
-DRA818 sa818_vhf(&Serial2, SA818_VHF);
-DRA818 sa818_uhf(&Serial2, SA818_UHF);
+DRA818 sa818_vhf(&RadioSerial, SA818_VHF);
+DRA818 sa818_uhf(&RadioSerial, SA818_UHF);
 DRA818 &sa818 = sa818_vhf;
 #ifdef BOARD_TTWR_REV21
 NoClassicBtSerial SerialBT;
@@ -319,10 +319,20 @@ static inline uint8_t sa818GroupLead(uint8_t) { return wantHighPower() ? 0 : 1; 
 // Standalone = no host app on USB or BLE. The radio then squelches and decodes CTCSS itself,
 // because its audio goes straight to the speaker; with a host, the ESP does both in software
 // (the radio stays in monitor mode with no tone) exactly as upstream.
+extern uint32_t lastUsbHostCommandMs;
+static constexpr uint32_t TTWR_USB_HOST_MS = 20000;   // USB counts as a host this long after its last command
+bool ttwrUsbHostActive() {
+  uint32_t last = lastUsbHostCommandMs;
+  return last != 0 && (uint32_t)(millis() - last) < TTWR_USB_HOST_MS;
+}
 static inline bool ttwrHostConnected() {
-  return protocolSessionConnected(protocolUsbSession) || protocolHasBleSession();
+  return ttwrUsbHostActive() || protocolHasBleSession();
 }
 static inline bool ttwrStandalone() { return !ttwrHostConnected(); }
+static constexpr uint8_t TTWR_HOST_RADIO_VOLUME = 3;
+static constexpr float TTWR_HOST_RX_GAIN = 56.0f;
+static constexpr float TTWR_HOST_RX_POSTGAIN = 3.0f;
+static inline uint8_t ttwrRadioVolume() { return ttwrStandalone() ? hw.volume : TTWR_HOST_RADIO_VOLUME; }
 static inline uint8_t sa818HwSquelch() { return ttwrStandalone() ? desiredState.squelch : 0; }
 static inline uint8_t sa818HwRxCtcss() { return ttwrStandalone() ? desiredState.ctcss_rx : 0; }
 static inline bool powerConfigChanged() {
@@ -348,8 +358,8 @@ bool radioConfigChanged() {
 }
 
 void drainRadioSerial() {
-  while (Serial2.available()) {
-    diagNoteRadioByte((uint8_t)Serial2.read());
+  while (RadioSerial.available()) {
+    diagNoteRadioByte((uint8_t)RadioSerial.read());
   }
 }
 
@@ -725,15 +735,11 @@ void earlyRadioPinsSetup() {
 }
 
 
-#ifndef TTWR_GATE
-#define TTWR_GATE -1
-#endif
-// Bring-up bisect: with -DTTWR_GATE=n, setup() parks at gate n printing "gate n".
-#define TTWR_GATE_POINT(n) do { if (TTWR_GATE == (n)) { for (;;) { Serial.printf("gate %d\n", (n)); delay(500); } } } while (0)
-
 void setup() {
-#if TTWR_GATE == 0
-  Serial.begin(115200);
+#ifdef BOARD_TTWR_REV21
+  // USB first: the ESP32-S3's USB-Serial-JTAG port only exists once Serial.begin() has run, and the
+  // buffers must be sized before the interrupt is live. Everything below can then be debugged over USB.
+  Serial.begin(115200);   // default 256-byte buffers: resizing them under the live USB interrupt breaks CDC
   TTWR_GATE_POINT(0);
 #endif
   // Pins first: resetDiagnosticsBegin() writes NVS and scans the core dump,
@@ -741,17 +747,27 @@ void setup() {
 #ifdef BOARD_TTWR_REV21
   ttwrRecoveryBegin();
 #endif
+  TTWR_GATE_POINT(15);
   boardSetup();
   ttwrStage = 1;
+  TTWR_GATE_POINT(7);
   earlyRadioPinsSetup();
+  TTWR_GATE_POINT(8);
   resetDiagnosticsBegin();
+  TTWR_GATE_POINT(9);
   loadPersistedRadioState();
   ttwrStage = 2;
   // Communication with Android via USB cable
+#ifndef BOARD_TTWR_REV21
   Serial.setRxBufferSize(USB_BUFFER_SIZE);
   Serial.setTxBufferSize(USB_BUFFER_SIZE);
+#endif
+#ifdef BOARD_TTWR_REV21
+  protocolUsbSession.windowSize = 256;   // matches the default HWCDC RX queue
+#else
   protocolUsbSession.windowSize = USB_BUFFER_SIZE;
   Serial.begin(115200);
+#endif
   Serial.println();
   Serial.println("===== kv4p serial output =====");
   Serial.println("Firmware " FIRMWARE_LABEL " (pgpilot fork: https://github.com/simeneide/kv4p-ht)");
@@ -796,12 +812,14 @@ void setup() {
     pinMode(hw.pins.pinHl, OUTPUT);
     digitalWrite(hw.pins.pinHl, LOW);  // High power
   }
+  TTWR_GATE_POINT(20);
   // Communication with DRA818V radio module via GPIO pins
-  Serial2.begin(9600, SERIAL_8N1, hw.pins.pinRfModuleRxd, hw.pins.pinRfModuleTxd);
-  Serial2.setTimeout(10);  // Very short so we don't tie up rx audio while reading from radio module (responses are tiny so this is ok)
+  RadioSerial.begin(9600, SERIAL_8N1, hw.pins.pinRfModuleRxd, hw.pins.pinRfModuleTxd);
+  RadioSerial.setTimeout(10);  // Very short so we don't tie up rx audio while reading from radio module (responses are tiny so this is ok)
   ttwrStage = 5;
-  //
+  TTWR_GATE_POINT(21);
   debugSetup();
+  TTWR_GATE_POINT(22);
   // Begin in STOPPED mode
   squelched = true;
   setMode(MODE_STOPPED);
@@ -860,15 +878,15 @@ void initRadio(bool isHigh) {
 // handshake (the last character before the line end is '0').
 bool sa818Handshake(uint32_t timeoutMs) {
   drainRadioSerial();
-  Serial2.print("AT+DMOCONNECT\r\n");
+  RadioSerial.print("AT+DMOCONNECT\r\n");
   radioBootInfo.handshakes++;
   ttwrDiagHs = radioBootInfo.handshakes;
   char line[32];
   size_t len = 0;
   uint32_t start = millis();
   while ((uint32_t)(millis() - start) < timeoutMs) {
-    while (Serial2.available()) {
-      char c = (char)Serial2.read();
+    while (RadioSerial.available()) {
+      char c = (char)RadioSerial.read();
       diagNoteRadioByte((uint8_t)c);
       if (c == '\r') {
         continue;
@@ -909,7 +927,7 @@ void radioModuleFound() {
   if (radioBootInfo.readyMs == 0) {
     radioBootInfo.readyMs = max<uint32_t>(1, millis() - sa818PowerUpMs);
   }
-  sa818.volume(hw.volume);
+  sa818.volume(ttwrRadioVolume());
   sa818.filters(false, false, false);
 }
 
@@ -1175,8 +1193,8 @@ void rssiLoop() {
         // TODO fix the dra818 library's implementation of rssi(). Right now it just drops the
         // return value from the module, and just tells us success/fail.
         // int rssi = dra->rssi();
-        Serial2.println("RSSI?");
-        String rssiResponse = Serial2.readString();
+        RadioSerial.println("RSSI?");
+        String rssiResponse = RadioSerial.readString();
         if (rssiResponse.length() > 7) {
           String rssiStr = rssiResponse.substring(5);
           int rssiInt    = rssiStr.toInt();
@@ -1301,6 +1319,15 @@ static TtwrFunc ttwrFunc = FN_FREQ;
 static const uint32_t ttwrStepsHz[] = {12500, 25000, 100000, 1000000};
 static uint8_t ttwrStepIdx = 0;
 static uint32_t ttwrOverlayUntilMs = 0;
+// Key lock: hold the encoder button 3 s. Locks the encoder and both buttons; the PTT button is unaffected.
+static bool ttwrKeyLock = false;
+static char ttwrMsg[22] = {};
+static uint32_t ttwrMsgUntilMs = 0;
+static void ttwrShowMsg(const char *m, uint32_t now, uint32_t ms) {
+  snprintf(ttwrMsg, sizeof(ttwrMsg), "%s", m);
+  ttwrMsgUntilMs = now + ms;
+  ttwrOverlayUntilMs = now + ms;
+}
 static uint32_t ttwrApplyAtMs = 0;       // 0 = nothing pending
 static bool ttwrHwSavePending = false;
 // Standalone TX: PTT button keys the radio with the onboard mic, only with no host app connected.
@@ -1314,6 +1341,7 @@ static bool ttwrPrevStandalone = true;
 static const uint8_t TTWR_VOL_MIN = 1, TTWR_VOL_MAX = 8, TTWR_SQL_MAX = 8, TTWR_TONE_MAX = 38;
 
 static void ttwrFormatOverlay(char *out, size_t n) {
+  if ((int32_t)(millis() - ttwrMsgUntilMs) < 0) { snprintf(out, n, "%s", ttwrMsg); return; }
   switch (ttwrFunc) {
     case FN_FREQ: {
       uint32_t st = ttwrStepsHz[ttwrStepIdx];
@@ -1399,8 +1427,23 @@ static bool ttwrLocalTxReady() {
       && ttwrApplyAtMs == 0 && ttwrRouteIsStandalone() && !battLow;
 }
 
+static void ttwrAudioProfileLoop() {
+  // Standalone: the radio volume drives the speaker. Host connected: the speaker amp is fed by the ESP
+  // but the radio's audio still leaks into it in proportion to the radio volume, so run the radio quiet
+  // and make up the level digitally (ahead of the soft squelch, which needs the noise at its usual size).
+  static int8_t applied = -1;
+  int8_t want = ttwrStandalone() ? 1 : 0;
+  if (want == applied || mode == MODE_TX || radioModuleStatus != RADIO_MODULE_FOUND) return;
+  if (sa818Command([&] { return sa818.volume(ttwrRadioVolume()); }, DEVICE_STATE_ERROR_RADIO_CONFIG_FAILED)) {
+    gain.setVolume(want ? 16.0f : TTWR_HOST_RX_GAIN);
+    postGain.setVolume(want ? 1.0f : TTWR_HOST_RX_POSTGAIN);
+    applied = want;
+  }
+}
+
 static void ttwrLocalTxLoop(uint32_t now) {
-  ttwrRequestRoute(ttwrStandalone());
+  ttwrAudioProfileLoop();
+  ttwrRequestRoute(ttwrRouteOverride >= 0 ? ttwrRouteOverride == 1 : ttwrStandalone());
   bool standalone = ttwrStandalone();
   if (standalone != ttwrPrevStandalone) {
     ttwrPrevStandalone = standalone;
@@ -1422,18 +1465,128 @@ static void ttwrLocalTxLoop(uint32_t now) {
   }
 }
 
+
+// ---- USB text console (bring-up / diagnostics) ----
+// Type a line in any serial terminal on the T-TWR's USB port. Debug logs also appear there as plain
+// text whenever no USB app has talked to the board in the last 20 s.
+static char ttwrConLine[64];
+static uint8_t ttwrConLen = 0;
+
+static void ttwrConStatus() {
+  Serial.printf("mode=%d host(usb=%d ble=%d) route(done=%d override=%d)\r\n", (int)mode, ttwrUsbHostActive(), protocolHasBleSession(), (int)ttwrRouteDone, (int)ttwrRouteOverride);
+  Serial.printf("radio=%d rx=%.4f tx=%.4f sq=%u vol=%u rssi=%u power=%s\r\n", (int)radioModuleStatus, appliedState.freq_rx, appliedState.freq_tx, desiredState.squelch, hw.volume, latestRssi, wantHighPower() ? "high" : "low");
+  Serial.printf("batt=%dmV charging=%d adcOverruns=%lu txgain=%.2f loopStage=%u heap=%u psram=%u\r\n", (int)ttwrBattMvShared, (int)ttwrChargingShared, (unsigned long)in.overrunCount(), txGain, (unsigned)ttwrLoopStage, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+}
+
+static void ttwrConExec(char *line) {
+  char *cmd = strtok(line, " ");
+  char *arg = strtok(nullptr, " ");
+  if (cmd && !strcmp(cmd, "level")) {
+    Serial.printf("rms=%.4f zcr=%.0f(thr 350) deadband=%.3f sqLevel=%u softOpen=%d carrier=%d hwSq=%d gain=%.1f hwVol=%u\r\n",
+                  softSquelchEffect.getDbgRms(), softSquelchEffect.getIirZcr(), softSquelchEffect.getDeadband(),
+                  (unsigned)softSquelchEffect.getDeadbandLevel(), (int)softSquelchEffect.isSoftOpen(),
+                  (int)softSquelchEffect.isCarrierDetected(), (int)softSquelchEffect.isHardwareSquelched(),
+                  gain.volume(), (unsigned)hw.volume);
+    Serial.printf("out rms=%.4f peak=%d clips=%lu postgain=%.1f\r\n", outMeter.rms(), outMeter.takePeak(), (unsigned long)outMeter.clipCount(), postGain.volume());
+    return;
+  }
+  if (cmd && !strcmp(cmd, "postgain") && arg) {
+    postGain.setVolume(atof(arg));
+    Serial.printf("post-squelch gain -> %.1f\r\n", postGain.volume());
+    return;
+  }
+  if (cmd && !strcmp(cmd, "rxgain") && arg) {
+    gain.setVolume(atof(arg));
+    Serial.printf("rx gain -> %.1f\r\n", gain.volume());
+    return;
+  }
+  if (cmd && !strcmp(cmd, "at") && arg) {
+    // Raw SA868 AT command, e.g. "at AT+DMOSETVOLUME=3". Debug only: the library's own state is not updated.
+    while (RadioSerial.available()) RadioSerial.read();
+    RadioSerial.print(arg); RadioSerial.print("\r\n");
+    uint32_t t0 = millis(); String reply;
+    while (millis() - t0 < 400) { while (RadioSerial.available()) reply += (char)RadioSerial.read(); delay(1); }
+    reply.replace("\r", ""); reply.replace("\n", " ");
+    Serial.printf("> %s\r\n< %s\r\n", arg, reply.c_str());
+    return;
+  }
+  if (cmd == nullptr) return;
+  if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) {
+    Serial.print("commands: status | level | rxgain <x> | postgain <x> | at <AT cmd> | route auto|host|std | aldo3 0|1 | tone <hz>|off | txgain <0.1-2> | dl | reboot\r\n");
+  } else if (!strcmp(cmd, "status")) {
+    ttwrConStatus();
+  } else if (!strcmp(cmd, "route") && arg) {
+    ttwrRouteOverride = !strcmp(arg, "host") ? 0 : !strcmp(arg, "std") ? 1 : -1;
+    Serial.printf("route override=%d (-1 auto, 0 host, 1 standalone)\r\n", (int)ttwrRouteOverride);
+  } else if (!strcmp(cmd, "aldo3") && arg) {
+    ttwrAldo3Force = atoi(arg) ? 1 : 0;
+    Serial.printf("ALDO3 -> %d (1 = amp fed by ESP GPIO45, 0 = amp fed by radio)\r\n", (int)ttwrAldo3Force);
+  } else if (!strcmp(cmd, "tone") && arg) {
+    if (!strcmp(arg, "off")) { noTone(TTWR_PIN_SPK_PWM); pinMode(TTWR_PIN_SPK_PWM, OUTPUT); digitalWrite(TTWR_PIN_SPK_PWM, LOW); Serial.print("tone off\r\n"); }
+    else { pinMode(TTWR_PIN_SPK_PWM, OUTPUT); tone(TTWR_PIN_SPK_PWM, atoi(arg)); Serial.printf("tone %d Hz on GPIO%d (needs ALDO3=1 to reach the speaker)\r\n", atoi(arg), TTWR_PIN_SPK_PWM); }
+  } else if (!strcmp(cmd, "txgain") && arg) {
+    float g = atof(arg);
+    if (g >= 0.05f && g <= 4.0f) { txGain = g; Serial.printf("txgain=%.2f\r\n", txGain); } else Serial.print("txgain 0.05..4\r\n");
+  } else if (!strcmp(cmd, "dl")) {
+    Serial.print("rebooting into download mode\r\n"); Serial.flush(); delay(100);
+    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+    esp_restart();
+  } else if (!strcmp(cmd, "reboot")) {
+    Serial.print("rebooting\r\n"); Serial.flush(); delay(100); esp_restart();
+  } else {
+    Serial.print("unknown command, try: help\r\n");
+  }
+}
+
+static uint32_t ttwrConRxCount = 0;
+void ttwrConsoleByte(uint8_t b) {
+  ttwrConRxCount++;
+  if (b == '\r' || b == '\n') {
+    if (ttwrConLen > 0) {
+      ttwrConLine[ttwrConLen] = '\0';
+      ttwrConLen = 0;
+      ttwrConExec(ttwrConLine);
+    }
+    return;
+  }
+  if (ttwrConLen < sizeof(ttwrConLine) - 1) ttwrConLine[ttwrConLen++] = (char)b;
+}
+
+// Once every 3 s, plain text, only while no USB app is talking: proves the USB console is alive.
+static void ttwrHeartbeat() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (now - last < 3000) return;
+  last = now;
+  if (ttwrUsbHostActive()) return;
+  Serial.printf("[hb] up=%lus loop=%u rxChars=%lu usbTxFree=%d\r\n", (unsigned long)(now / 1000), (unsigned)ttwrLoopStage, (unsigned long)ttwrConRxCount, (int)Serial.availableForWrite());
+}
+
 void ttwrControlsLoop() {
+  ttwrHeartbeat();
   uint32_t now = millis();
   static bool settingsLoaded = false;
   if (!settingsLoaded) {
     settingsLoaded = true;
     prefs.begin("ttwr", true);
     ttwrLocalTxEnabled = prefs.getBool("loc_tx", true);
+    ttwrKeyLock = prefs.getBool("keylock", false);
     prefs.end();
   }
   ttwrLocalTxLoop(now);
   int turns = ttwrEncoderTake();
   TtwrButtonEvent ev = ttwrButtonsPoll(now);
+  if (ev == BTN_OK_HOLD && mode != MODE_TX && !ttwrLocalTx) {
+    ttwrKeyLock = !ttwrKeyLock;
+    prefs.begin("ttwr", false);
+    prefs.putBool("keylock", ttwrKeyLock);
+    prefs.end();
+    ttwrShowMsg(ttwrKeyLock ? "KEYS LOCKED" : "KEYS UNLOCKED", now, 2000);
+    ev = BTN_NONE; turns = 0;
+  } else if (ttwrKeyLock && (turns != 0 || ev != BTN_NONE)) {
+    ttwrShowMsg("LOCKED: HOLD OK 3s", now, 1500);   // remind how to unlock; PTT still works
+    ev = BTN_NONE; turns = 0;
+  }
   bool locked = ttwrHostConnected() || mode == MODE_TX || ttwrLocalTx;
   if (!locked && (turns != 0 || ev != BTN_NONE)) {
     switch (ev) {
@@ -1478,7 +1631,7 @@ void ttwrUiLoop() {
   s.highPower = wantHighPower();
   s.uhf = hw.rfModuleType == RF_SA818_UHF;
   s.physPtt = isPhysPttDown;
-  bool usb = protocolSessionConnected(protocolUsbSession);
+  bool usb = ttwrUsbHostActive();
   bool ble = protocolHasBleSession();
   s.link = usb && ble ? UI_LINK_BOTH : usb ? UI_LINK_USB : ble ? UI_LINK_BLE : UI_LINK_NONE;
   s.memoryId = appliedState.memoryId;
@@ -1492,6 +1645,7 @@ void ttwrUiLoop() {
   s.diagPd = digitalRead(hw.pins.pinPd);
   s.diagRxLevel = digitalRead(hw.pins.pinRfModuleRxd);
   s.remote = ttwrHostConnected();
+  s.keyLock = ttwrKeyLock;
   s.overlay = (int32_t)(millis() - ttwrOverlayUntilMs) < 0;
   if (s.overlay) ttwrFormatOverlay(s.overlayText, sizeof(s.overlayText));
   // While tuning, show the pending frequency, not the last applied one.

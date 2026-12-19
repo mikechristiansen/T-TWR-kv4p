@@ -207,6 +207,25 @@ ConverterStream<int16_t> rxDownsampledEffects(effects, rxDownsample);
 StreamCopy rxCopier(rxOut, rxDownsampledEffects, AUDIO_FRAME_SAMPLES_48K * sizeof(int16_t));
 Boost mute(0.0);
 Boost gain(16.0);
+class OutMeterEffect : public AudioEffect {   // bring-up: level of what is handed to the encoder
+ public:
+  effect_t process(effect_t in) override {
+    float x = (float)in / 32768.0f;
+    meanSq += 0.0001f * (x * x - meanSq);
+    int a = in < 0 ? -(int)in : (int)in;
+    if (a > peakAbs) peakAbs = a;
+    if (a >= 32760) clips++;
+    return in;
+  }
+  OutMeterEffect* clone() override { return new OutMeterEffect(*this); }
+  float rms() const { return sqrtf(meanSq > 0 ? meanSq : 0); }
+  int takePeak() { int p = peakAbs; peakAbs = 0; return p; }
+  uint32_t clipCount() const { return clips; }
+ private:
+  volatile float meanSq = 0; volatile int peakAbs = 0; volatile uint32_t clips = 0;
+};
+OutMeterEffect outMeter;
+Boost postGain(1.0);   // after the squelch/mute: raises voice without changing what the squelch sees
 DCOffsetRemover dcOffsetRemover(DECAY_TIME, AUDIO_SAMPLE_RATE);
 AfskTapEffect afskTapEffect;
 FreeDvTapEffect freeDvTapEffect;
@@ -303,6 +322,8 @@ void initI2SRx() {
   effects.addEffect(freeDvTapEffect);
   effects.addEffect(softSquelchEffect);
   effects.addEffect(mute);
+  effects.addEffect(postGain);
+  effects.addEffect(outMeter);
   effects.begin(rxInfo);
   // open output
   rxDownsample.begin();

@@ -41,6 +41,7 @@ struct TtwrUiSnapshot {
   uint8_t squelch = 0;
   uint8_t ctcssTx = 0;
   bool localTx = false;         // standalone TX from the front panel
+  bool keyLock = false;         // front-panel controls locked (PTT still works)
   bool remote = false;          // a host app is connected: local tuning is locked
   bool overlay = false;         // show the local-control line (recent front-panel input)
   char overlayText[22] = {};
@@ -80,6 +81,13 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
   if (battPct >= 0) snprintf(buf, sizeof(buf), "%s%d%%", charging ? "+" : "", battPct);
   else snprintf(buf, sizeof(buf), "--%%");
   ttwrOled.drawStr(128 - ttwrOled.getStrWidth(buf), 8, buf);
+  if (s.keyLock) {   // small padlock between the GPS and battery fields
+    ttwrOled.drawFrame(100 - 14, 4, 7, 5);
+    ttwrOled.drawBox(100 - 15, 6, 9, 4);
+    ttwrOled.drawHLine(100 - 13, 2, 5);
+    ttwrOled.drawVLine(100 - 13, 2, 3);
+    ttwrOled.drawVLine(100 - 9, 2, 3);
+  }
   ttwrOled.drawHLine(0, 11, 128);
 
   if (!s.radioOk) {
@@ -144,12 +152,12 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
 }
 
 static void ttwrUiTaskFn(void *) {
-  Serial1.begin(9600, SERIAL_8N1, TTWR_PIN_GNSS_RX, TTWR_PIN_GNSS_TX);
+  Serial2.begin(9600, SERIAL_8N1, TTWR_PIN_GNSS_RX, TTWR_PIN_GNSS_TX);
   uint32_t lastDraw = 0, lastBatt = 0;
   int battPct = -1;
   bool charging = false;
   for (;;) {
-    while (Serial1.available()) ttwrGps.encode(Serial1.read());
+    while (Serial2.available()) ttwrGps.encode(Serial2.read());
     ttwrRouteApply();
     uint32_t now = millis();
     if (now - lastBatt >= 2000) {

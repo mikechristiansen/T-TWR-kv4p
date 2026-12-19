@@ -70,6 +70,10 @@ public:
     }
 
     ctcssDetector.process(input);
+    {   // bring-up meter: running mean-square of the post-gain input
+      float xr = (float)input / 32768.0f;
+      dbgMeanSq += (zcrAlpha * 0.4f) * (xr * xr - dbgMeanSq);
+    }
     if (hardwareSquelched) {
       return input;
     }
@@ -92,6 +96,10 @@ public:
   float getIirZcr() const {
     return iirZcr;
   }
+
+  // Bring-up: RMS of the audio reaching the squelch, as a fraction of full scale.
+  float getDbgRms() const { return sqrtf(dbgMeanSq > 0.0f ? dbgMeanSq : 0.0f); }
+  bool isHardwareSquelched() const { return hardwareSquelched; }
 
   // Raw HF-noise decision for channel access. Unlike isSoftOpen(), this does
   // not apply the user's CTCSS audio gate or the UI squelch bypass.
@@ -142,6 +150,7 @@ private:
   float previousOutsideSample = 0.0f;
   float zcrAlpha = 0.0f;
   float iirZcr = 0.0f;
+  volatile float dbgMeanSq = 0.0f;
   uint32_t aboveThresholdSamples = 0;
   bool softSqOpen = false;
   bool hardwareSquelched = false;

@@ -54,7 +54,7 @@ static inline int ttwrEncoderTake() {
 }
 
 // ---- Buttons ----
-enum TtwrButtonEvent : uint8_t { BTN_NONE = 0, BTN_OK_SHORT, BTN_OK_LONG, BTN_DOWN_SHORT, BTN_DOWN_LONG };
+enum TtwrButtonEvent : uint8_t { BTN_NONE = 0, BTN_OK_SHORT, BTN_OK_LONG, BTN_OK_HOLD, BTN_DOWN_SHORT, BTN_DOWN_LONG, BTN_DOWN_HOLD };
 
 struct TtwrButton {
   explicit TtwrButton(uint8_t p) : pin(p) {}
@@ -63,15 +63,17 @@ struct TtwrButton {
   bool lastRaw = false;
   uint32_t rawChangedMs = 0;
   uint32_t pressedMs = 0;
-  bool longFired = false;
+  bool holdFired = false;
 };
 
 static TtwrButton ttwrBtnOk(TTWR_PIN_ENC_OK);
 static TtwrButton ttwrBtnDown(TTWR_PIN_BTN_DOWN);
 static const uint32_t TTWR_BTN_DEBOUNCE_MS = 30;
 static const uint32_t TTWR_BTN_LONG_MS = 700;
+static const uint32_t TTWR_BTN_HOLD_MS = 3000;   // key lock / unlock
 
-// 0 = nothing, 1 = short press (on release), 2 = long press (fires while held)
+// 0 = nothing, 1 = short press (on release), 2 = long press 0.7-3 s (on release),
+// 3 = hold >= 3 s (fires while still held; the release then produces nothing)
 static inline uint8_t ttwrButtonStep(TtwrButton &b, uint32_t now) {
   bool raw = digitalRead(b.pin) == LOW;
   if (raw != b.lastRaw) {
@@ -83,14 +85,14 @@ static inline uint8_t ttwrButtonStep(TtwrButton &b, uint32_t now) {
     b.stable = raw;
     if (raw) {
       b.pressedMs = now;
-      b.longFired = false;
-    } else if (!b.longFired) {
-      ev = 1;
+      b.holdFired = false;
+    } else if (!b.holdFired) {
+      ev = ((now - b.pressedMs) >= TTWR_BTN_LONG_MS) ? 2 : 1;
     }
   }
-  if (b.stable && !b.longFired && (now - b.pressedMs) >= TTWR_BTN_LONG_MS) {
-    b.longFired = true;
-    ev = 2;
+  if (b.stable && !b.holdFired && (now - b.pressedMs) >= TTWR_BTN_HOLD_MS) {
+    b.holdFired = true;
+    ev = 3;
   }
   return ev;
 }
@@ -108,9 +110,11 @@ static inline TtwrButtonEvent ttwrButtonsPoll(uint32_t now) {
   uint8_t e = ttwrButtonStep(ttwrBtnOk, now);
   if (e == 1) return BTN_OK_SHORT;
   if (e == 2) return BTN_OK_LONG;
+  if (e == 3) return BTN_OK_HOLD;
   e = ttwrButtonStep(ttwrBtnDown, now);
   if (e == 1) return BTN_DOWN_SHORT;
   if (e == 2) return BTN_DOWN_LONG;
+  if (e == 3) return BTN_DOWN_HOLD;
   return BTN_NONE;
 }
 

@@ -1,3 +1,9 @@
+#ifndef TTWR_GATE
+#define TTWR_GATE -1
+#endif
+// Bring-up bisect: with -DTTWR_GATE=n, setup() parks at gate n printing "gate n".
+#define TTWR_GATE_POINT(n) do { if (TTWR_GATE == (n)) { for (;;) { Serial.printf("gate %d\n", (n)); esp_task_wdt_reset(); delay(500); } } } while (0)
+
 /*
 T-TWR Rev2.1 board layer for the kv4p/PgPilot firmware.
 Pin map from LilyGO T-TWR lib utilities.h and schematic T-TWR-Plus_Rev2.1.pdf.
@@ -14,6 +20,8 @@ Only compiled when BOARD_TTWR_REV21 is defined.
 
 // ---- Radio (SA868) ----
 // kv4p naming is from the ESP32's point of view: RXD = pin the ESP receives on.
+// LilyGO's own firmware puts the radio on UART1 and the GPS on UART2; do the same.
+#define RadioSerial Serial1
 #define TTWR_PIN_RF_RXD      48   // ESP RX <- SA868 TXD
 #define TTWR_PIN_RF_TXD      39   // ESP TX -> SA868 RXD
 #define TTWR_PIN_PTT         41   // active low, same as kv4p
@@ -89,6 +97,9 @@ static void ttwrRecoveryTask(void *) {
   }
 }
 static inline void ttwrRecoveryBegin() {
+#ifndef TTWR_ENABLE_RECOVERY
+  return;   // off by default: a terminal asserting DTR can look like a held BOOT button. Use the console `dl` command.
+#endif
   xTaskCreate(ttwrRecoveryTask, "ttwrRecov", 2048, nullptr, 1, nullptr);
 }
 
@@ -100,9 +111,12 @@ static inline void ttwrBoardInit() {
   // Route ESP audio to the radio mic; the onboard mic goes to the ESP ADC.
   pinMode(TTWR_PIN_MIC_CH_SEL, OUTPUT);
   digitalWrite(TTWR_PIN_MIC_CH_SEL, HIGH);
+  TTWR_GATE_POINT(10);
 
   Wire.begin(TTWR_PIN_I2C_SDA, TTWR_PIN_I2C_SCL);
+  TTWR_GATE_POINT(11);
   ttwrPmuOk = ttwrPmu.begin(Wire, AXP2101_SLAVE_ADDRESS, TTWR_PIN_I2C_SDA, TTWR_PIN_I2C_SCL);
+  TTWR_GATE_POINT(12);
   if (ttwrPmuOk) {
     ttwrPmu.enableBattDetection();
     ttwrPmu.enableVbusVoltageMeasure();
@@ -114,9 +128,11 @@ static inline void ttwrBoardInit() {
     ttwrPmu.disableDLDO1();         // radio flash/downloader port: not used
     ttwrPmu.setChargingLedMode(XPOWERS_CHG_LED_OFF);
   }
+  TTWR_GATE_POINT(13);
   // OLED strap tells us which SA868 is fitted.
   if (ttwrI2cProbe(TTWR_OLED_ADDR_UHF)) ttwrBand = TTWR_BAND_UHF;
   else if (ttwrI2cProbe(TTWR_OLED_ADDR_VHF)) ttwrBand = TTWR_BAND_VHF;
+  TTWR_GATE_POINT(14);
 }
 
 // ---- Audio routing: standalone (no host app) vs host (app connected) ----
@@ -128,6 +144,8 @@ static inline void ttwrBoardInit() {
 // request (ttwrRequestRoute) and the UI task applies it (ttwrRouteApply).
 static volatile int8_t ttwrRouteWanted = -1;   // -1 none, 0 host, 1 standalone
 static volatile int8_t ttwrRouteDone = -1;
+static volatile int8_t ttwrRouteOverride = -1;  // console: -1 auto, 0 host, 1 standalone
+static volatile int8_t ttwrAldo3Force = -1;     // console: request ALDO3 0/1 (UI task applies)
 static volatile int ttwrBattMvShared = -1;
 static volatile bool ttwrChargingShared = false;
 
@@ -135,6 +153,10 @@ static inline void ttwrRequestRoute(bool standalone) { ttwrRouteWanted = standal
 static inline bool ttwrRouteIsStandalone() { return ttwrRouteDone == 1; }
 
 static inline void ttwrRouteApply() {   // UI task only
+  if (ttwrAldo3Force >= 0) {
+    if (ttwrPmuOk) { if (ttwrAldo3Force) { ttwrPmu.setALDO3Voltage(3300); ttwrPmu.enableALDO3(); } else ttwrPmu.disableALDO3(); }
+    ttwrAldo3Force = -1;
+  }
   int8_t want = ttwrRouteWanted;
   if (want < 0 || want == ttwrRouteDone) return;
   if (want == 1) {

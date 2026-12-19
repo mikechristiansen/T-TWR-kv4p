@@ -93,6 +93,12 @@ static constexpr size_t AX25_MAX_KISS_DATA_LEN =
 #define DEFAULT_PIN_HL        -1
 #define DEFAULT_VOLUME         8
 #else
+#define RadioSerial Serial2   // UART for the radio module
+// T-TWR bring-up hooks are no-ops on the classic ESP32 builds.
+static volatile uint8_t ttwrStage = 0, ttwrLoopStage = 0;
+static volatile uint16_t ttwrDiagHs = 0;
+static inline void diagNoteRadioByte(uint8_t) {}
+#define TTWR_GATE_POINT(n) do {} while (0)
 // Connections to radio module
 #define DEFAULT_PIN_RF_RXD    16
 #define DEFAULT_PIN_RF_TXD    17

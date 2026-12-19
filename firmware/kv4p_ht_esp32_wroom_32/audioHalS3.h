@@ -35,6 +35,9 @@ public:
   // Returns false (with nothing left running) if the driver could not start.
   bool begin(const Config &cfg) {
     if (running) return true;
+#ifdef TTWR_TEST_NO_ADC
+    return false;   // bring-up bisect: leave the ADC peripheral alone
+#endif
     savedCfg = cfg;
     int channel = gpioToAdc1Channel(cfg.pin);
     if (channel < 0) return false;

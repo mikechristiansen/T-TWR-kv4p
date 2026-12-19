@@ -110,6 +110,9 @@ static_assert(TX_JITTER_CAPACITY_MS > TX_PREROLL_WIRELESS_MS, "the pre-roll must
 // clock without querying the DMA. Also measures time spent blocked in
 // i2s_write, which should stay near zero; if it grows, the DAC is running
 // slower than the clock model assumes.
+#ifdef BOARD_TTWR_REV21
+static float txGain = 1.0f;
+#endif
 class CountingPrint : public Print {
 public:
   explicit CountingPrint(Print &target) : target(target) {}
@@ -119,7 +122,26 @@ public:
   size_t write(const uint8_t *data, size_t len) override {
     bytes += len;
     int64_t start = esp_timer_get_time();
-    size_t written = target.write(data, len);
+    size_t written;
+#ifdef BOARD_TTWR_REV21
+    if (txGain != 1.0f && (len & 1) == 0) {
+      // Bring-up knob (console "txgain"): scale the 16-bit mono samples.
+      int16_t tmp[256];
+      const int16_t *in = reinterpret_cast<const int16_t *>(data);
+      size_t n = len / 2;
+      written = 0;
+      while (n > 0) {
+        size_t c = n > 256 ? 256 : n;
+        for (size_t i = 0; i < c; i++) {
+          int32_t v = (int32_t)(in[i] * txGain);
+          tmp[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v;
+        }
+        written += target.write(reinterpret_cast<const uint8_t *>(tmp), c * 2);
+        in += c; n -= c;
+      }
+    } else
+#endif
+    written = target.write(data, len);
     int64_t took = esp_timer_get_time() - start;
     // A mono frame is written one sample at a time by the I2S wrapper, which
     // costs a few ms of CPU on its own; only count waits for a DMA buffer
