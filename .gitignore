@@ -4,3 +4,6 @@
 .DS_Store
 reference/*/
 firmware/compile_commands.json
+docs/IDEAS.md
+docs/PORT_PLAN.md
+docs/HARDWARE.md

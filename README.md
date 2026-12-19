@@ -33,9 +33,6 @@ Upstream firmware targets the ESP32-WROOM-32 kv4p board. This fork adds, in `fir
 ## Documentation
 
 - [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) – buttons, modes, display, pixel colours, console, flashing
-- [`docs/HARDWARE.md`](docs/HARDWARE.md) – verified facts and pin map (items marked `?` are unverified)
-- [`docs/PORT_PLAN.md`](docs/PORT_PLAN.md) – port plan, risks, open questions
-- [`docs/IDEAS.md`](docs/IDEAS.md) – future ideas (Karearea_Connect support, UHF <-> Zello bridge)
 
 ## Build and flash
 
