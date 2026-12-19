@@ -1,19 +1,63 @@
 # T-TWR kv4p port
 
-Port of the kv4p-ht firmware (the version PgPilot talks to) to the LILYGO T-TWR Rev2.1 (ESP32-S3 + SA868 UHF/VHF module, OLED, GPS, battery, encoder).
+A port of the [kv4p-ht](https://github.com/VanceVagell/kv4p-ht) firmware, in the
+[PgPilot](https://github.com/simeneide/kv4p-ht)-compatible fork (branch `pgpilot/i2s-tx-guard`,
+baseline commit `6bfd944`), to the **LILYGO T-TWR Rev2.1** (ESP32-S3 + SA868 UHF/VHF module,
+SH1106 OLED, AXP2101 power chip, L76K GPS, rotary encoder).
 
-- `docs/HARDWARE.md` – verified facts and pin map (with open questions)
-- `docs/PORT_PLAN.md` – phased port plan, risks, open questions
-- `docs/IDEAS.md` – device utility ideas, Karearea_Connect support, UHF <-> Zello bridge
-- `firmware/` – PgPilot firmware baseline (`pgpilot/i2s-tx-guard` @ 6bfd944) + `ttwr-rev21` env; port in progress
-- `reference/` – put upstream clones here (git-ignored): `T-TWR`, `kv4p-ht` (and the PgPilot fork)
+The KISS/KV4P vendor protocol is unchanged, so the unit connects to PgPilot and other
+kv4p apps over USB or BLE as a normal kv4p radio. It also works standalone, using the
+T-TWR's own speaker, wheel and display.
 
-## Quick start (once reference repos are cloned)
+> **Status: working bring-up, not a finished release.** Receive, audio, USB console,
+> BLE/USB host mode, display, status pixel and key lock work on the author's unit.
+> The transmit path has had little testing. Never transmit without a suitable load or
+> an appropriate amateur radio licence for your band and region.
+
+## What this fork changes
+
+Upstream firmware targets the ESP32-WROOM-32 kv4p board. This fork adds, in `firmware/`:
+
+- A `ttwr-rev21` PlatformIO environment and board layer (`boardTtwr.h`, `audioHalS3.h`,
+  `uiTtwr.h`, `inputTtwr.h`) for the ESP32-S3 and the Rev2.1 audio switching matrix.
+- Standalone operation: wheel controls volume, frequency, squelch, CTCSS tone, power and
+  local TX; 3 s hold on the wheel button locks the keys (PTT stays active).
+- OLED status screen (all caps): frequency, mode, battery, GPS fix and satellites, BLE state.
+- RGB status pixel (idle, connected, receiving, transmitting, key lock, low battery).
+- PWR button: 3 s hold toggles BLE off/on (runtime only).
+- A USB text console (`help`, `status`, `level`, `i2c`, `pmukey`, gain and volume commands).
+- Fixes found during bring-up: radio UART moved to `Serial1` (so USB-CDC works), ESP32-S3
+  ADC overflow hang, host-mode audio levels (radio volume plus digital gain), and a soft
+  squelch latch that left the squelch open in standalone mode.
+
+## Documentation
+
+- [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) – buttons, modes, display, pixel colours, console, flashing
+- [`docs/HARDWARE.md`](docs/HARDWARE.md) – verified facts and pin map (items marked `?` are unverified)
+- [`docs/PORT_PLAN.md`](docs/PORT_PLAN.md) – port plan, risks, open questions
+- [`docs/IDEAS.md`](docs/IDEAS.md) – future ideas (Karearea_Connect support, UHF <-> Zello bridge)
+
+## Build and flash
+
+```bash
+cd firmware
+pio run -e ttwr-rev21                              # build
+pio run -e ttwr-rev21 -t upload --upload-port <port>   # flash
+```
+
+If the port stops responding, hold the BOOT button while plugging in USB to enter the
+bootloader. `esp32dev` still builds for the original kv4p board.
+
+Optional upstream clones for reference go in `reference/` (git-ignored):
+
 ```bash
 git clone https://github.com/Xinyuan-LilyGO/T-TWR reference/T-TWR
 git clone https://github.com/VanceVagell/kv4p-ht reference/kv4p-ht
-git clone https://github.com/simeneide/kv4p-ht reference/kv4p-ht-simeneide   # PgPilot firmware is on branch pgpilot/i2s-tx-guard
-cd firmware && pio run
+git clone https://github.com/simeneide/kv4p-ht reference/kv4p-ht-simeneide
 ```
 
-Status: planning. See PORT_PLAN.md "Open questions" first.
+## Credits and licence
+
+Based on the work of Vance Vagell (kv4p-ht), the PgPilot fork by simeneide, and LILYGO's
+T-TWR examples. This repository is licensed under the **GNU GPL v3** (see [`LICENSE`](LICENSE)),
+the same licence as kv4p-ht. Not affiliated with or endorsed by the upstream authors or LILYGO.
