@@ -136,7 +136,6 @@ If the board doesn't respond: unplug, **hold BOOT**, plug in, release after abou
 
 ## Known limitations
 
-- No BME280 environment sensor on this board (the I2C scan finds only the OLED and power chip).
 - GPS: only the fix state and satellite count are shown; position and time aren't used or sent anywhere yet.
 - Repeater offsets and memories are managed from the app. The front panel tunes simplex only.
 - The first second of each received transmission is faded in by the Android app. This is app behaviour.

@@ -1509,13 +1509,6 @@ static void ttwrConExec(char *line) {
       if (!ttwrI2cProbe(a)) continue;
       n++;
       Serial.printf("  0x%02X", a);
-      if (a == 0x76 || a == 0x77) {   // BMx280 chip id register 0xD0: 0x60 BME280, 0x58 BMP280
-        Wire.beginTransmission(a); Wire.write(0xD0);
-        if (Wire.endTransmission(false) == 0 && Wire.requestFrom((int)a, 1) == 1) {
-          uint8_t id = Wire.read();
-          Serial.printf("  chip id 0x%02X (%s)", id, id == 0x60 ? "BME280" : id == 0x58 ? "BMP280" : "unknown");
-        }
-      }
       Serial.print("\r\n");
     }
     Serial.printf("%d device(s)\r\n", n);
