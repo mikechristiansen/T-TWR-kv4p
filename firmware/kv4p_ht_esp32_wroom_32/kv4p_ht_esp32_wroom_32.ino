@@ -1315,8 +1315,8 @@ void squelchLoop() {
 // through reconcileDesiredState(), so persistence and tuning behave the same.
 // They are locked while a host app is connected, and never key the transmitter:
 // TX stays a host-mediated action (see HOST_STATE_TX_ALLOWED).
-enum TtwrFunc : uint8_t { FN_FREQ = 0, FN_VOL, FN_SQL, FN_TONE, FN_PWR, FN_TXEN, FN_COUNT };
-static TtwrFunc ttwrFunc = FN_FREQ;
+enum TtwrFunc : uint8_t { FN_VOL = 0, FN_FREQ, FN_SQL, FN_TONE, FN_PWR, FN_TXEN, FN_COUNT };
+static TtwrFunc ttwrFunc = FN_VOL;   // the wheel controls volume by default
 static const uint32_t ttwrStepsHz[] = {12500, 25000, 100000, 1000000};
 static uint8_t ttwrStepIdx = 0;
 static uint32_t ttwrOverlayUntilMs = 0;
@@ -1521,6 +1521,20 @@ static void ttwrConExec(char *line) {
     Serial.printf("%d device(s)\r\n", n);
     return;
   }
+  if (cmd && !strcmp(cmd, "pmukey")) {
+    // Read-only: how the AXP2101 power key (the PWR button) is configured. Debug only (shares the I2C bus with the UI task).
+    auto rd = [](uint8_t reg) -> int {
+      Wire.beginTransmission(AXP2101_SLAVE_ADDRESS); Wire.write(reg);
+      if (Wire.endTransmission(false) != 0 || Wire.requestFrom((int)AXP2101_SLAVE_ADDRESS, 1) != 1) return -1;
+      return Wire.read();
+    };
+    int r22 = rd(0x22), r27 = rd(0x27);
+    static const char *offT[] = {"4s", "6s", "8s", "10s"};
+    static const char *onT[] = {"128ms", "512ms", "1s", "2s"};
+    Serial.printf("reg0x22=0x%02X (long-press shutdown %s)  reg0x27=0x%02X\r\n", r22, r22 < 0 ? "?" : ((r22 >> 1) & 1) ? "ENABLED" : "disabled", r27);
+    if (r27 >= 0) Serial.printf("power-off hold=%s  power-on press=%s\r\n", offT[(r27 >> 2) & 3], onT[r27 & 3]);
+    return;
+  }
   if (cmd && !strcmp(cmd, "at") && arg) {
     // Raw SA868 AT command, e.g. "at AT+DMOSETVOLUME=3". Debug only: the library's own state is not updated.
     while (RadioSerial.available()) RadioSerial.read();
@@ -1608,11 +1622,21 @@ void ttwrControlsLoop() {
     ttwrShowMsg("LOCKED: HOLD OK 3s", now, 1500);   // remind how to unlock; PTT still works
     ev = BTN_NONE; turns = 0;
   }
+  if (ttwrPwrHoldEvent) {       // PWR held 3 s (uiTtwr.h): BLE on/off, runtime only
+    ttwrPwrHoldEvent = false;
+    if (ttwrKeyLock) {
+      ttwrShowMsg("LOCKED: HOLD OK 3s", now, 1500);
+    } else {
+      bool on = !bleKissStream.isEnabled();
+      bleKissStream.setEnabled(on);
+      ttwrShowMsg(on ? "BLE ON" : "BLE OFF", now, 2000);
+    }
+  }
   bool locked = ttwrHostConnected() || mode == MODE_TX || ttwrLocalTx;
   if (!locked && (turns != 0 || ev != BTN_NONE)) {
     switch (ev) {
       case BTN_OK_SHORT:  ttwrFunc = (TtwrFunc)((ttwrFunc + 1) % FN_COUNT); break;
-      case BTN_OK_LONG:   ttwrFunc = FN_FREQ; break;
+      case BTN_OK_LONG:   ttwrFunc = FN_VOL; break;
       case BTN_DOWN_SHORT:
         if (ttwrFunc == FN_FREQ) ttwrStepIdx = (ttwrStepIdx + 1) % (sizeof(ttwrStepsHz) / sizeof(ttwrStepsHz[0]));
         break;
@@ -1637,8 +1661,9 @@ void ttwrUiLoop() {
   if (now - lastMs < 100) return;
   lastMs = now;
   TtwrUiSnapshot s;
-  s.mode = (mode == MODE_TX || ttwrLocalTx) ? UI_TX : (mode == MODE_RX ? UI_RX : UI_STOPPED);
+  s.mode = (mode == MODE_TX || ttwrLocalTx) ? UI_TX : ((mode == MODE_RX || ttwrStandalone()) ? UI_RX : UI_STOPPED);  // standalone: the radio is always listening, even though no app has opened the audio stream
   s.localTx = ttwrLocalTx;
+  s.bleOff = !bleKissStream.isEnabled();
   // Standalone: the radio squelches, so "open" is its SQ line (low = carrier), not the ESP's soft squelch.
   s.squelchOpen = ttwrStandalone() ? (digitalRead(hw.pins.pinSq) == LOW) : !squelched;
   s.radioOk = radioModuleStatus == RADIO_MODULE_FOUND;

@@ -127,6 +127,10 @@ static inline void ttwrBoardInit() {
     ttwrPmu.disableALDO3();         // speaker amp stays under radio control
     ttwrPmu.disableDLDO1();         // radio flash/downloader port: not used
     ttwrPmu.setChargingLedMode(XPOWERS_CHG_LED_OFF);
+    ttwrPmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+    ttwrPmu.clearIrqStatus();
+    ttwrPmu.enableIRQ(XPOWERS_AXP2101_PKEY_POSITIVE_IRQ | XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ);  // PWR button edges (read in the UI task)
+    pinMode(TTWR_PIN_PMU_IRQ, INPUT_PULLUP);
   }
   TTWR_GATE_POINT(13);
   // OLED strap tells us which SA868 is fitted.

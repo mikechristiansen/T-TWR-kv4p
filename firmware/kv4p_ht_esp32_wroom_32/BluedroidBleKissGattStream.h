@@ -226,7 +226,26 @@ public:
     (void)drainOutgoing(_config.maxNotifyChunksPerLoop);
   }
 
+  // Runtime BLE on/off (front-panel PWR hold). Off: drop the client, stop advertising and stay hidden until re-enabled.
+  void setEnabled(bool on) {
+    _advertisingAllowed = on;
+    if (!_begun) {
+      return;
+    }
+    if (on) {
+      startAdvertising();
+    } else {
+      BLEDevice::stopAdvertising();
+      disconnectClient();
+      BLEDevice::stopAdvertising();
+    }
+  }
+  bool isEnabled() const { return _advertisingAllowed; }
+
   void startAdvertising() {
+    if (!_advertisingAllowed) {
+      return;
+    }
     BLEAdvertising *adv = BLEDevice::getAdvertising();
     if (adv == nullptr) {
       return;
@@ -552,6 +571,7 @@ private:
   bool _notifySubscribed = false;
   bool _hasConnId = false;
   bool _advertisingConfigured = false;
+  bool _advertisingAllowed = true;
   bool _lastNotifySucceeded = false;
   bool _lastNotifyStatusSeen = false;
   uint16_t _connId = 0;

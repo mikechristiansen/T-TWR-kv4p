@@ -12,20 +12,24 @@ A UHF (SA868) radio that works two ways:
 | Control | Action | Result |
 |---|---|---|
 | **Encoder wheel** | Turn | Changes the value of the selected function (see below) |
-| **Encoder button (OK)** | Short press | Next function: FREQ, VOL, SQL, TONE, PWR, TXEN, then back to FREQ |
-| | Long press (0.7–3 s, acts on release) | Jump back to FREQ |
+| **Encoder button (OK)** | Short press | Next function: VOLUME, FREQ, SQL, TONE, POWER, LOCAL TX, then back to VOLUME |
+| | Long press (0.7–3 s, acts on release) | Jump back to VOLUME (the default) |
 | | **Hold 3 s** | **Key lock on/off** (see below) |
 | **BOOT / DOWN button** (GPIO 0) | Short press while on FREQ | Cycle the tuning step: 12.5 kHz, 25 kHz, 100 kHz, 1 MHz |
 | **PTT button** (GPIO 3) | Hold | Transmit (standalone only, if LOCAL TX is ON). Never affected by the key lock |
+| **PWR button** | Hold **3 s** | **BLE on/off** (the screen shows `BLE OFF` / `BLE ON`; while off, the top-left says `BLE_OFF`). Ignored while the key lock is on |
+| | Hold about **6 s** | **Powers the unit off** (power chip, not the firmware). Release before 6 s if you only want the BLE toggle |
 
 Whenever you touch the wheel or buttons, a one-line overlay at the bottom of the screen shows the selected function and its value for about 3 seconds.
 
 ## Functions (cycled with OK)
 
+The wheel controls **VOLUME** by default. Press OK once to reach FREQ.
+
 | Function | Range | Notes |
 |---|---|---|
-| **FREQ** | Module band (UHF) | Simplex (TX = RX). Repeater offsets come from the app |
 | **VOLUME** | 1–8 | Radio volume (the speaker). Saved to flash when the wheel rests |
+| **FREQ** | Module band (UHF) | Simplex (TX = RX). Repeater offsets come from the app |
 | **SQUELCH** | 0–8 | 0 = squelch open (constant noise). Higher = needs a stronger signal |
 | **TONE** | 0–38 | CTCSS tone for TX and RX. 0 = none |
 | **POWER** | LOW / HIGH | TX power |
@@ -35,10 +39,29 @@ Frequency, squelch, tone and power are applied to the radio a moment after you s
 
 ## The screen
 
-- **Top bar:** link (`--` none, `BLE`, `USB`, `USB+BLE`), GPS (`GPS` = fix, `gps?` = no fix), a padlock when keys are locked, battery percent (a `+` means charging).
-- **Main area:** the frequency; the mode (`idle`, `RX`, `TX`, `STOP`); a signal bar (RSSI) while receiving, or the TX audio level while transmitting; `HI`/`LO` power.
+- **Top bar:** link (`--` none, `BLE`, `USB`, `USB+BLE`, or `BLE_OFF` when BLE has been switched off), GPS (`GPS` = fix, `GPS?` = no fix), a padlock when keys are locked, battery percent (a `+` means charging).
+- **Main area:** the frequency; the mode (`idle`, `RX`, `TX`, `STOP`; see below); a signal bar (RSSI) while receiving, or the TX audio level while transmitting; `HI`/`LO` power.
+- **`STOP`** only appears while an app (PgPilot) is connected but hasn't opened the RX audio stream. It isn't a fault. With no app connected the unit is a standalone radio, so it shows `idle` or `RX`.
 - **Footer:** CTCSS tone (`T--` = none), band, memory number if one is selected, satellites in view once there's a fix.
 - **"RADIO NOT FOUND"** means the SA868 didn't answer. The lines under it are diagnostics, which are useful for a bug report.
+
+All on-screen text is upper case.
+
+## Status pixel
+
+The pixel at the upper right shows the state at a glance. Where several apply, the first row wins.
+
+| Colour | Meaning |
+|---|---|
+| **Red, flashing** | Radio (SA868) not responding |
+| **Red, steady** | Transmitting |
+| **Amber, flashing** | Battery below 15% and not charging |
+| **Green** | Receiving a signal (squelch open) |
+| **Purple** | Key lock is on (and nothing above applies) |
+| **Dim blue** | PgPilot connected over USB or BLE |
+| Off | Idle, nothing connected |
+
+It's kept dim on purpose. Change `TTWR_PIXEL_LEVEL` in `uiTtwr.h` to alter the brightness.
 
 ## Modes of operation
 
@@ -70,6 +93,17 @@ Hold the encoder button for **3 seconds** to lock or unlock. The padlock appears
 - Runs from USB or the battery; the percentage in the top bar comes from the PMU (AXP2101).
 - TX is refused when the battery is low (standalone).
 - The unit boots in a few seconds. The OLED comes up after the radio handshake.
+- Rev2.1 powers the radio module straight from the battery, so run it with a battery fitted.
+
+### Power button
+
+The PWR button goes to the AXP2101 power chip, not directly to the ESP32.
+
+- **Hold about 6 s: power off.** The chip's long-press shutdown is enabled and set to 6 s (read from the chip with the `pmukey` console command).
+- **Press briefly: power on**, when the unit has been switched off. The chip's power-on press time is 128 ms.
+- **Hold 3 s: BLE on/off.** The firmware sees the button through the power chip's key-press interrupts (PMU IRQ line, GPIO 4) and toggles BLE while the button is still held. BLE off drops any connected app and stops advertising; USB is unaffected. It's runtime only: BLE is back on after a reboot.
+- A short press does nothing.
+- Not tested on the unit: what happens when you hold PWR while USB is plugged in, and whether a separate reset button exists. Those come from the power-chip settings and the vendor docs, not from trying it.
 
 ## USB console (for debugging)
 
@@ -85,6 +119,8 @@ Open the USB serial port at 115200 baud in any terminal (`screen /dev/cu.usbmode
 | `txgain <x>` | Scale TX audio from the app (default 1.0) |
 | `rxgain <x>`, `postgain <x>` | Pre- and post-squelch RX gain |
 | `at <AT+...>` | Send a raw SA868 AT command (debug only) |
+| `i2c` | Scan the I2C bus (OLED `0x3D`, power chip `0x34`; nothing else is fitted) |
+| `pmukey` | Show how the PWR button is set up in the power chip |
 | `dl` | Reboot into download mode (for flashing) |
 | `reboot` | Reboot |
 
@@ -100,7 +136,7 @@ If the board doesn't respond: unplug, **hold BOOT**, plug in, release after abou
 
 ## Known limitations
 
-- BME280 environment sensor: not supported yet.
+- No BME280 environment sensor on this board (the I2C scan finds only the OLED and power chip).
 - GPS: only the fix state and satellite count are shown; position and time aren't used or sent anywhere yet.
 - Repeater offsets and memories are managed from the app. The front panel tunes simplex only.
 - The first second of each received transmission is faded in by the Android app. This is app behaviour.

@@ -42,6 +42,7 @@ struct TtwrUiSnapshot {
   uint8_t ctcssTx = 0;
   bool localTx = false;         // standalone TX from the front panel
   bool keyLock = false;         // front-panel controls locked (PTT still works)
+  bool bleOff = false;          // BLE switched off from the front panel (PWR hold)
   bool remote = false;          // a host app is connected: local tuning is locked
   bool overlay = false;         // show the local-control line (recent front-panel input)
   char overlayText[22] = {};
@@ -63,6 +64,14 @@ static inline void ttwrUiPublish(const TtwrUiSnapshot &s) {
   portEXIT_CRITICAL(&ttwrUiMux);
 }
 
+// All on-screen text is upper case.
+static void ttwrDraw(int x, int y, const char *str) {
+  char b[40]; size_t i = 0;
+  for (; str[i] && i < sizeof(b) - 1; i++) b[i] = (char)toupper((unsigned char)str[i]);
+  b[i] = 0;
+  ttwrOled.drawStr(x, y, b);
+}
+
 static void ttwrUiDrawBar(int x, int y, int w, int h, int value, int maxValue) {
   ttwrOled.drawFrame(x, y, w, h);
   int fill = (int)((long)(w - 2) * constrain(value, 0, maxValue) / maxValue);
@@ -74,13 +83,13 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
   // Status line
   ttwrOled.setFont(u8g2_font_6x10_tf);
   const char *link = s.link == UI_LINK_BOTH ? "USB+BLE" : s.link == UI_LINK_USB ? "USB" : s.link == UI_LINK_BLE ? "BLE" : "--";
-  ttwrOled.drawStr(0, 8, link);
+  ttwrDraw(0, 8, s.bleOff ? "BLE_OFF" : link);
   char buf[24];
   snprintf(buf, sizeof(buf), "%s%s", gpsFix ? "GPS" : "gps", gpsFix ? "" : "?");
-  ttwrOled.drawStr(48, 8, buf);
+  ttwrDraw(48, 8, buf);
   if (battPct >= 0) snprintf(buf, sizeof(buf), "%s%d%%", charging ? "+" : "", battPct);
   else snprintf(buf, sizeof(buf), "--%%");
-  ttwrOled.drawStr(128 - ttwrOled.getStrWidth(buf), 8, buf);
+  ttwrDraw(128 - ttwrOled.getStrWidth(buf), 8, buf);
   if (s.keyLock) {   // small padlock between the GPS and battery fields
     ttwrOled.drawFrame(100 - 14, 4, 7, 5);
     ttwrOled.drawBox(100 - 15, 6, 9, 4);
@@ -92,15 +101,15 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
 
   if (!s.radioOk) {
     ttwrOled.setFont(u8g2_font_8x13B_tf);
-    ttwrOled.drawStr(8, 28, "RADIO NOT FOUND");
+    ttwrDraw(8, 28, "RADIO NOT FOUND");
     ttwrOled.setFont(u8g2_font_5x7_tf);
     char d[28];
     snprintf(d, sizeof(d), "st%u hs%u rx%u pd%d r%d", (unsigned)ttwrStage, (unsigned)ttwrDiagHs, (unsigned)diagRadioRxBytes, digitalRead(TTWR_PIN_PD), digitalRead(TTWR_PIN_RF_RXD));
-    ttwrOled.drawStr(0, 42, d);
+    ttwrDraw(0, 42, d);
     snprintf(d, sizeof(d), "%02X %02X %02X %02X %02X %02X", diagRadioLast[0], diagRadioLast[1], diagRadioLast[2], diagRadioLast[3], diagRadioLast[4], diagRadioLast[5]);
-    ttwrOled.drawStr(0, 52, d);
+    ttwrDraw(0, 52, d);
     snprintf(d, sizeof(d), "lp%u f%u lost%u err%u pr%u", (unsigned)ttwrLoopStage, (unsigned)ttwrDiagFound, (unsigned)ttwrDiagLost, (unsigned)ttwrDiagErr, (unsigned)ttwrDiagProbes);
-    ttwrOled.drawStr(0, 62, d);
+    ttwrDraw(0, 62, d);
     ttwrOled.sendBuffer();
     return;
   }
@@ -113,9 +122,9 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
   } else {
     snprintf(buf, sizeof(buf), "-----.----");
   }
-  ttwrOled.drawStr(2, 36, buf);
+  ttwrDraw(2, 36, buf);
   ttwrOled.setFont(u8g2_font_6x10_tf);
-  ttwrOled.drawStr(104, 36, "MHz");
+  ttwrDraw(104, 36, "MHz");
 
   // Mode line
   ttwrOled.setFont(u8g2_font_8x13B_tf);
@@ -123,31 +132,31 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
   if (s.mode == UI_TX) {
     ttwrOled.drawBox(0, 41, 28, 14);
     ttwrOled.setDrawColor(0);
-    ttwrOled.drawStr(4, 52, m);
+    ttwrDraw(4, 52, m);
     ttwrOled.setDrawColor(1);
   } else {
-    ttwrOled.drawStr(2, 52, m);
+    ttwrDraw(2, 52, m);
   }
   // Level: TX audio level while keyed, otherwise RSSI
   int level = s.mode == UI_TX ? s.txLevel : s.rssi;
   ttwrUiDrawBar(36, 43, 60, 10, level, 255);
   ttwrOled.setFont(u8g2_font_6x10_tf);
-  ttwrOled.drawStr(100, 52, s.highPower ? "HI" : "LO");
+  ttwrDraw(100, 52, s.highPower ? "HI" : "LO");
 
   // Footer
   if (s.overlay || s.remote) {
     ttwrOled.drawBox(0, 54, 128, 10);
     ttwrOled.setDrawColor(0);
-    ttwrOled.drawStr(2, 63, s.overlay ? s.overlayText : "REMOTE CONTROL");
+    ttwrDraw(2, 63, s.overlay ? s.overlayText : "REMOTE CONTROL");
     ttwrOled.setDrawColor(1);
     ttwrOled.sendBuffer();
     return;
   }
   if (s.ctcssRx) snprintf(buf, sizeof(buf), "T%02u", s.ctcssRx); else snprintf(buf, sizeof(buf), "T--");
-  ttwrOled.drawStr(0, 63, buf);
-  ttwrOled.drawStr(28, 63, s.uhf ? "UHF" : "VHF");
-  if (s.memoryId >= 0) { snprintf(buf, sizeof(buf), "M%d", s.memoryId); ttwrOled.drawStr(60, 63, buf); }
-  if (gpsFix) { snprintf(buf, sizeof(buf), "%dsat", sats); ttwrOled.drawStr(128 - ttwrOled.getStrWidth(buf), 63, buf); }
+  ttwrDraw(0, 63, buf);
+  ttwrDraw(28, 63, s.uhf ? "UHF" : "VHF");
+  if (s.memoryId >= 0) { snprintf(buf, sizeof(buf), "M%d", s.memoryId); ttwrDraw(60, 63, buf); }
+  if (gpsFix) { snprintf(buf, sizeof(buf), "%dsat", sats); ttwrDraw(128 - ttwrOled.getStrWidth(buf), 63, buf); }
   ttwrOled.sendBuffer();
 }
 
@@ -176,6 +185,26 @@ static void ttwrUiPixel(const TtwrUiSnapshot &s, int battPct, bool charging, uin
   neopixelWrite(TTWR_PIN_PIXELS, r, g, b);
 }
 
+// PWR button = AXP2101 power key. The firmware sees it through the PMU IRQ line (GPIO 4): press/release edges.
+// A hold of TTWR_PWR_HOLD_MS (while still held) raises ttwrPwrHoldEvent. The chip itself powers off at 6 s.
+#define TTWR_PWR_HOLD_MS 3000
+static volatile bool ttwrPwrHoldEvent = false;
+static void ttwrPwrKeyPoll(uint32_t now) {
+  static bool pressed = false, fired = false;
+  static uint32_t t0 = 0, lastPoll = 0;
+  if (!ttwrPmuOk) return;
+  if (now - lastPoll >= 30) {
+    lastPoll = now;
+    if (digitalRead(TTWR_PIN_PMU_IRQ) == LOW) {
+      ttwrPmu.getIrqStatus();
+      if (ttwrPmu.isPekeyNegativeIrq()) { pressed = true; fired = false; t0 = now; }
+      if (ttwrPmu.isPekeyPositiveIrq()) { pressed = false; }
+      ttwrPmu.clearIrqStatus();
+    }
+  }
+  if (pressed && !fired && now - t0 >= TTWR_PWR_HOLD_MS) { fired = true; ttwrPwrHoldEvent = true; }
+}
+
 static void ttwrUiTaskFn(void *) {
   Serial2.begin(9600, SERIAL_8N1, TTWR_PIN_GNSS_RX, TTWR_PIN_GNSS_TX);
   uint32_t lastDraw = 0, lastBatt = 0;
@@ -185,6 +214,7 @@ static void ttwrUiTaskFn(void *) {
     while (Serial2.available()) ttwrGps.encode(Serial2.read());
     ttwrRouteApply();
     uint32_t now = millis();
+    ttwrPwrKeyPoll(now);
     if (now - lastBatt >= 2000) {
       lastBatt = now;
       battPct = ttwrBatteryPercent();
@@ -214,9 +244,9 @@ static inline void ttwrUiBegin() {
   ttwrOled.setBusClock(400000);
   ttwrOled.clearBuffer();
   ttwrOled.setFont(u8g2_font_8x13B_tf);
-  ttwrOled.drawStr(8, 28, "kv4p T-TWR");
+  ttwrDraw(8, 28, "kv4p T-TWR");
   ttwrOled.setFont(u8g2_font_6x10_tf);
-  ttwrOled.drawStr(8, 46, ttwrBand == TTWR_BAND_UHF ? "UHF  PgPilot fw" : "VHF  PgPilot fw");
+  ttwrDraw(8, 46, ttwrBand == TTWR_BAND_UHF ? "UHF  PgPilot fw" : "VHF  PgPilot fw");
   ttwrOled.sendBuffer();
   xTaskCreatePinnedToCore(ttwrUiTaskFn, "ttwrUi", 6144, nullptr, 1, &ttwrUiTask, 0);
 }
