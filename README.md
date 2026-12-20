@@ -22,7 +22,7 @@ Upstream firmware targets the ESP32-WROOM-32 kv4p board. This fork adds, in `fir
   `uiTtwr.h`, `inputTtwr.h`) for the ESP32-S3 and the Rev2.1 audio switching matrix.
 - Standalone operation: wheel controls volume, frequency, squelch, CTCSS tone, power and
   local TX; 3 s hold on the wheel button locks the keys (PTT stays active).
-- OLED status screen (all caps): frequency, mode, battery, GPS fix and satellites, BLE state.
+- OLED status screen (all caps): frequency, mode, battery, BLE state (GPS is compiled out by default; `-DTTWR_GPS_ENABLE=1` re-enables it).
 - RGB status pixel (idle, connected, receiving, transmitting, key lock, low battery).
 - PWR button: 3 s hold toggles BLE off/on (runtime only).
 - A USB text console (`help`, `status`, `level`, `i2c`, `pmukey`, gain and volume commands).

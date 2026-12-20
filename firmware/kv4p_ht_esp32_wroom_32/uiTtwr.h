@@ -86,7 +86,9 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
   ttwrDraw(0, 8, s.bleOff ? "BLE_OFF" : link);
   char buf[24];
   snprintf(buf, sizeof(buf), "%s%s", gpsFix ? "GPS" : "gps", gpsFix ? "" : "?");
+#if TTWR_GPS_ENABLE
   ttwrDraw(48, 8, buf);
+#endif
   if (battPct >= 0) snprintf(buf, sizeof(buf), "%s%d%%", charging ? "+" : "", battPct);
   else snprintf(buf, sizeof(buf), "--%%");
   ttwrDraw(128 - ttwrOled.getStrWidth(buf), 8, buf);
@@ -156,7 +158,7 @@ static void ttwrUiRender(const TtwrUiSnapshot &s, int battPct, bool charging, bo
   ttwrDraw(0, 63, buf);
   ttwrDraw(28, 63, s.uhf ? "UHF" : "VHF");
   if (s.memoryId >= 0) { snprintf(buf, sizeof(buf), "M%d", s.memoryId); ttwrDraw(60, 63, buf); }
-  if (gpsFix) { snprintf(buf, sizeof(buf), "%dsat", sats); ttwrDraw(128 - ttwrOled.getStrWidth(buf), 63, buf); }
+  if (TTWR_GPS_ENABLE && gpsFix) { snprintf(buf, sizeof(buf), "%dsat", sats); ttwrDraw(128 - ttwrOled.getStrWidth(buf), 63, buf); }
   ttwrOled.sendBuffer();
 }
 
@@ -206,12 +208,16 @@ static void ttwrPwrKeyPoll(uint32_t now) {
 }
 
 static void ttwrUiTaskFn(void *) {
+#if TTWR_GPS_ENABLE
   Serial2.begin(9600, SERIAL_8N1, TTWR_PIN_GNSS_RX, TTWR_PIN_GNSS_TX);
+#endif
   uint32_t lastDraw = 0, lastBatt = 0;
   int battPct = -1;
   bool charging = false;
   for (;;) {
+#if TTWR_GPS_ENABLE
     while (Serial2.available()) ttwrGps.encode(Serial2.read());
+#endif
     ttwrRouteApply();
     uint32_t now = millis();
     ttwrPwrKeyPoll(now);

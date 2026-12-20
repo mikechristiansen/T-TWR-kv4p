@@ -39,7 +39,7 @@ Frequency, squelch, tone and power are applied to the radio a moment after you s
 
 ## The screen
 
-- **Top bar:** link (`--` none, `BLE`, `USB`, `USB+BLE`, or `BLE_OFF` when BLE has been switched off), GPS (`GPS` = fix, `GPS?` = no fix), a padlock when keys are locked, battery percent (a `+` means charging).
+- **Top bar:** link (`--` none, `BLE`, `USB`, `USB+BLE`, or `BLE_OFF` when BLE has been switched off), a padlock when keys are locked, battery percent (a `+` means charging).
 - **Main area:** the frequency; the mode (`idle`, `RX`, `TX`, `STOP`; see below); a signal bar (RSSI) while receiving, or the TX audio level while transmitting; `HI`/`LO` power.
 - **`STOP`** only appears while an app (PgPilot) is connected but hasn't opened the RX audio stream. It isn't a fault. With no app connected the unit is a standalone radio, so it shows `idle` or `RX`.
 - **Footer:** CTCSS tone (`T--` = none), band, memory number if one is selected, satellites in view once there's a fix.
@@ -136,6 +136,6 @@ If the board doesn't respond: unplug, **hold BOOT**, plug in, release after abou
 
 ## Known limitations
 
-- GPS: only the fix state and satellite count are shown; position and time aren't used or sent anywhere yet.
+- GPS: switched off in firmware (its power rail is off to save current) and hidden from the display. Build with `-DTTWR_GPS_ENABLE=1` to bring it back; it then shows the fix state (`GPS` / `GPS?`) and satellite count.
 - Repeater offsets and memories are managed from the app. The front panel tunes simplex only.
 - The first second of each received transmission is faded in by the Android app. This is app behaviour.

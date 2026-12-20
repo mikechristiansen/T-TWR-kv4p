@@ -10,6 +10,12 @@ Pin map from LilyGO T-TWR lib utilities.h and schematic T-TWR-Plus_Rev2.1.pdf.
 Only compiled when BOARD_TTWR_REV21 is defined.
 */
 #pragma once
+
+// GPS is unused for now: its power rail (ALDO4) stays off and the UI hides the GPS fields.
+// Build with -DTTWR_GPS_ENABLE=1 to bring it back.
+#ifndef TTWR_GPS_ENABLE
+#define TTWR_GPS_ENABLE 0
+#endif
 #ifdef BOARD_TTWR_REV21
 
 #include <Arduino.h>
@@ -122,8 +128,12 @@ static inline void ttwrBoardInit() {
     ttwrPmu.enableVbusVoltageMeasure();
     ttwrPmu.enableBattVoltageMeasure();
     ttwrPmu.enableSystemVoltageMeasure();
+#if TTWR_GPS_ENABLE
     ttwrPmu.setALDO4Voltage(3300);  // GPS
     ttwrPmu.enableALDO4();
+#else
+    ttwrPmu.disableALDO4();         // GPS unused: keep its rail off to save current
+#endif
     ttwrPmu.disableALDO3();         // speaker amp stays under radio control
     ttwrPmu.disableDLDO1();         // radio flash/downloader port: not used
     ttwrPmu.setChargingLedMode(XPOWERS_CHG_LED_OFF);
