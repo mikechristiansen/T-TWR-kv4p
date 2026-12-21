@@ -21,8 +21,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <AudioTools.h>
 #include <AudioTools/AudioCodecs/CodecADPCM.h>
 #include <esp_task_wdt.h>
+#include <driver/gpio.h>
+#include <driver/i2s.h>
 #include <AfskModulator.h>
 #include <FreeDv2400b.h>
+#ifdef BOARD_TTWR_REV21
+#endif
 #include "globals.h"
 #include "protocol.h"
 #include "state.h"
@@ -111,6 +115,10 @@ static_assert(TX_JITTER_CAPACITY_MS > TX_PREROLL_WIRELESS_MS, "the pre-roll must
 // i2s_write, which should stay near zero; if it grows, the DAC is running
 // slower than the clock model assumes.
 #ifdef BOARD_TTWR_REV21
+#include "voiceFilter.h"
+#include "voiceComp.h"
+#endif
+#ifdef BOARD_TTWR_REV21
 static float txGain = 1.0f;
 #endif
 class CountingPrint : public Print {
@@ -158,13 +166,123 @@ private:
 };
 
 bool txStreamConfigured = false;
+// T-TWR (ESP32-S3): the PDM TX clock runs 13/12 (about 8.3%) faster than the requested rate: asking for 48000 Hz
+// plays at about 52 kHz (measured on the air and by timing the DMA writes). Requesting 48000 * 12/13 plays at 48 kHz.
+// Console `txrate <Hz>` overrides this for tuning; `txrate 0` = uncompensated (the requested rate as is).
+#ifdef BOARD_TTWR_REV21
+#define TTWR_TX_RATE_DEFAULT_HZ 44308
+#else
+#define TTWR_TX_RATE_DEFAULT_HZ 0
+#endif
+uint32_t ttwrTxRateHz = TTWR_TX_RATE_DEFAULT_HZ;
+// T-TWR: PgPilot audio is compressed and peak-limited below the SA868's own limiter (a ceiling of 0.02 of full scale, chosen by
+// ear against 0.012/0.03/0.05 with a fixed speech clip). Without it the module hard-limits speech and adds distortion.
+// Console `txcomp 0` turns it off, `txcomp <ceiling>` retunes it. See voiceComp.h.
+#define TTWR_TX_COMP_CEILING 0.02f
 bool txDecodeStreamStarted = false;
 I2SStream out;
 AudioInfo txInfo(AUDIO_SAMPLE_RATE, 1, 16);
 AudioInfo txAudioInfo(AUDIO_WIRE_SAMPLE_RATE, 1, 16);
+#ifdef BOARD_TTWR_REV21
+// Stops the PDM output while the transmitted voice is digital silence, and restarts it on the first louder chunk.
+// Measured with the SDR (captures 18-27 to 18-29, 2026-12-21): the running PDM adds about 35-40 Hz rms of in-band idle noise
+// and a set of lines at multiples of 1 kHz that the module hears as a hiss; with the I2S driver stopped both fall to the
+// receiver floor. The pin is released to high-Z while stopped (as endI2STx does) so the AC-coupling cap sees no step.
+// The writer is still paced in real time while stopped, so the playout bookkeeping that counts bytes written against the
+// clock (txPlayoutDeficitSamples) sees the same timing as with the DMA ring draining. Console: `txgate`.
+class PdmSilenceGate : public Print {
+public:
+  explicit PdmSilenceGate(Print &target) : target(target) {}
+  size_t write(uint8_t b) override { return write(&b, 1); }
+  size_t write(const uint8_t *data, size_t len) override {
+    if (!enabled || (len & 1)) {
+      if (stopped) resume();
+      return target.write(data, len);
+    }
+    const int16_t *smp = reinterpret_cast<const int16_t *>(data);
+    size_t n = len / 2;
+    int peak = 0;
+    for (size_t i = 0; i < n; i++) {
+      int a = smp[i] < 0 ? -(int)smp[i] : (int)smp[i];
+      if (a > peak) peak = a;
+    }
+    lastPeak = peak;
+    if (!stopped) {
+      size_t w = target.write(data, len);
+      if (peak <= quietLevel) {
+        quietSamples += n;
+        if (quietSamples >= hangSamples()) pause();
+      } else {
+        quietSamples = 0;
+      }
+      return w;
+    }
+    if (peak >= wakeLevel) {
+      resume();
+      return target.write(data, len);
+    }
+    // Stopped and still quiet: consume the samples at the real playout rate instead of writing them.
+    nextUs += (int64_t)n * 1000000 / AUDIO_SAMPLE_RATE;
+    while ((int64_t)(nextUs - esp_timer_get_time()) > 1500) delay(1);
+    return len;
+  }
+  // Called when the TX driver is (re)installed: the stream starts running with no quiet history.
+  void reset() { stopped = false; quietSamples = 0; }
+  bool isStopped() const { return stopped; }
+  bool enabled = true;
+  int quietLevel = 24;      // peak (16-bit counts, after compressor and upsampler) at or below this counts as silence
+  int wakeLevel = 48;       // a chunk with peak at or above this restarts the output
+  uint32_t hangMs = 250;    // silence this long before the output is stopped
+  int lastPeak = 0;
+  uint32_t pauses = 0, resumes = 0;
+  uint64_t stoppedUs = 0;
+private:
+  size_t hangSamples() const { return (size_t)hangMs * AUDIO_SAMPLE_RATE / 1000; }
+  void pause() {
+    gpio_set_direction((gpio_num_t)hw.pins.pinAudioOut, GPIO_MODE_INPUT);   // high-Z first, then stop the peripheral
+    i2s_stop(I2S_NUM_0);
+    stopped = true;
+    pauses++;
+    stopAtUs = esp_timer_get_time();
+    nextUs = stopAtUs;
+  }
+  void resume() {
+    // Restart: zero the ring, start the peripheral, then reconnect the pin. This leaves one 1-2 ms click before the first
+    // word (the module reacting to the PDM stream appearing at its input); no restart ordering, mid-rail bias or settle delay
+    // removed it (see experiments/voice-tx-2026-12-21).
+    i2s_zero_dma_buffer(I2S_NUM_0);
+    i2s_start(I2S_NUM_0);
+    i2s_pin_config_t pins = {};
+    pins.mck_io_num = I2S_PIN_NO_CHANGE;
+    pins.bck_io_num = I2S_PIN_NO_CHANGE;
+    pins.ws_io_num = I2S_PIN_NO_CHANGE;
+    pins.data_out_num = hw.pins.pinAudioOut;
+    pins.data_in_num = I2S_PIN_NO_CHANGE;
+    i2s_set_pin(I2S_NUM_0, &pins);   // re-enables the output and routes the PDM signal back to the pin
+    stoppedUs += (uint64_t)(esp_timer_get_time() - stopAtUs);
+    resumes++;
+    stopped = false;
+    quietSamples = 0;
+  }
+  Print &target;
+  bool stopped = false;
+  size_t quietSamples = 0;
+  int64_t nextUs = 0, stopAtUs = 0;
+};
+PdmSilenceGate txPdmGate(out);
+CountingPrint txOutCounter(txPdmGate);
+#else
 CountingPrint txOutCounter(out);
+#endif
 AudioUpsampleOutput txUpsample(txOutCounter);
 VolumeMeter txVolumeMeter(txUpsample);
+#ifdef BOARD_TTWR_REV21
+TxVoiceFilter txVoiceFilter(txVolumeMeter, 16000.0f);
+TxVoiceComp txVoiceComp(txVoiceFilter, 16000.0f);
+// High-pass ahead of the compressor so rumble does not steer its gain. Default cutoff below; console `txhpf <Hz>` (0 = off).
+#define TTWR_TX_HPF_HZ 250.0f
+TxVoiceHighPass txVoiceHpf(txVoiceComp, 16000.0f);
+#endif
 // The library decoder collects bytes into a 128-byte block and decodes each
 // full block. Its position in the block (current_byte) is never reset: end()
 // is not safe to re-begin on the pinned library, so the decoder lives across
@@ -215,7 +333,11 @@ protected:
 };
 
 TxAdpcmDecoder txAdpcmDecoder(AV_CODEC_ID_ADPCM_IMA_WAV, AUDIO_FRAME_BYTES);
+#ifdef BOARD_TTWR_REV21
+EncodedAudioStream txDecodeStream(&txVoiceHpf, &txAdpcmDecoder);
+#else
 EncodedAudioStream txDecodeStream(&txVolumeMeter, &txAdpcmDecoder);
+#endif
 
 // Tx runaway detection stuff
 uint32_t txStartTime = -1;
@@ -391,6 +513,9 @@ bool initI2STx() {
   freeDvTx.setMagnitude(16383);
   auto config = out.defaultConfig(TX_MODE);
   config.copyFrom(txInfo);
+#ifdef BOARD_TTWR_REV21
+  if (ttwrTxRateHz) config.sample_rate = ttwrTxRateHz;
+#endif
   config.pin_data = hw.pins.pinAudioOut;
 #ifdef BOARD_TTWR_REV21
   // S3: no APLL, and GPIO27 is not usable (flash/PSRAM pins). PDM TX needs only the data pin.
@@ -432,6 +557,9 @@ bool initI2STx() {
     txDecodeStreamStarted = true;
   }
   i2s_zero_dma_buffer(I2S_NUM_0);
+#ifdef BOARD_TTWR_REV21
+  txPdmGate.reset();
+#endif
   // Start TX meter at full scale to match radio-style TX indication.
   // Subsequent audio frames update this to the measured TX audio level.
   updateTxAudioLevel(1.0f);
@@ -714,6 +842,144 @@ void processTxAx25(const uint8_t *src, size_t len, float txDelayMs, float txTail
   afskMod.modulate(src, len, txAfskBlock, TX_AFSK_BLOCK_SAMPLES, txDelayMs,
     txTailMs);
 }
+
+#ifdef BOARD_TTWR_REV21
+// Calibration: a steady sine of amplitude peak (fraction of full scale) through the same TX path.
+void processTxTone(float hz, float peak, float durMs, float leadMs, float tailMs) {
+  if (!txStreamConfigured) return;
+  int16_t blk[TX_AFSK_BLOCK_SAMPLES];
+  auto silence = [&](float ms) {
+    size_t left = (size_t)(ms * AUDIO_SAMPLE_RATE / 1000.0f);
+    memset(blk, 0, sizeof(blk));
+    while (left) {
+      size_t c = left < TX_AFSK_BLOCK_SAMPLES ? left : TX_AFSK_BLOCK_SAMPLES;
+      out.write((const uint8_t *)blk, c * sizeof(int16_t));
+      esp_task_wdt_reset();
+      left -= c;
+    }
+  };
+  silence(leadMs);
+  size_t left = (size_t)(durMs * AUDIO_SAMPLE_RATE / 1000.0f);
+  const float inc = 2.0f * (float)M_PI * hz / (float)AUDIO_SAMPLE_RATE;
+  float ph = 0;
+  while (left) {
+    size_t c = left < TX_AFSK_BLOCK_SAMPLES ? left : TX_AFSK_BLOCK_SAMPLES;
+    for (size_t i = 0; i < c; i++) {
+      blk[i] = (int16_t)(sinf(ph) * peak * 32767.0f);
+      ph += inc;
+      if (ph > 2.0f * (float)M_PI) ph -= 2.0f * (float)M_PI;
+    }
+    out.write((const uint8_t *)blk, c * sizeof(int16_t));
+    esp_task_wdt_reset();
+    left -= c;
+  }
+  silence(tailMs);
+}
+
+// Constant-level test signal (peak is a signed fraction of full scale; 0 = digital silence with the carrier up).
+// A steady level through the AC-coupled mic path should be silent on air, so any pulse train at the DMA buffer rate
+// means samples are being dropped, held or zeroed at the buffer joins.
+void processTxDc(float level, float durMs, float leadMs, float tailMs) {
+  if (!txStreamConfigured) return;
+  int16_t blk[TX_AFSK_BLOCK_SAMPLES];
+  auto fill = [&](int16_t v, float ms) {
+    size_t left = (size_t)(ms * AUDIO_SAMPLE_RATE / 1000.0f);
+    for (size_t i = 0; i < TX_AFSK_BLOCK_SAMPLES; i++) blk[i] = v;
+    while (left) {
+      size_t c = left < TX_AFSK_BLOCK_SAMPLES ? left : TX_AFSK_BLOCK_SAMPLES;
+      out.write((const uint8_t *)blk, c * sizeof(int16_t));
+      esp_task_wdt_reset();
+      left -= c;
+    }
+  };
+  fill(0, leadMs);
+  fill((int16_t)(level * 32767.0f), durMs);
+  fill(0, tailMs);
+}
+
+// Multi-tone speech-band test: 21 equal-amplitude tones at 310 + 131.3*k Hz (310..2936 Hz), fixed pseudo-random phases,
+// total rms = rmsFrac of full scale. Nothing is present above 3 kHz, so any energy the receiver sees above ~3.4 kHz is
+// intermodulation made by the PDM / module chain. Tones use a sample recurrence to stay cheap at 48 kHz.
+void processTxMulti(float rmsFrac, float durMs, float leadMs, float tailMs) {
+  if (!txStreamConfigured) return;
+  constexpr int N = 21;
+  int16_t blk[TX_AFSK_BLOCK_SAMPLES];
+  auto silence = [&](float ms) {
+    size_t left = (size_t)(ms * AUDIO_SAMPLE_RATE / 1000.0f);
+    memset(blk, 0, sizeof(blk));
+    while (left) {
+      size_t c = left < TX_AFSK_BLOCK_SAMPLES ? left : TX_AFSK_BLOCK_SAMPLES;
+      out.write((const uint8_t *)blk, c * sizeof(int16_t));
+      esp_task_wdt_reset();
+      left -= c;
+    }
+  };
+  float k2[N], y1[N], y2[N];
+  const float amp = rmsFrac * sqrtf(2.0f / N) * 32767.0f;
+  uint32_t r = 12345u;
+  for (int i = 0; i < N; i++) {
+    float w = 2.0f * (float)M_PI * (310.0f + 131.3f * i) / (float)AUDIO_SAMPLE_RATE;
+    r = r * 1664525u + 1013904223u;
+    float ph = 2.0f * (float)M_PI * (float)(r >> 8) / 16777216.0f;
+    k2[i] = 2.0f * cosf(w);
+    y1[i] = sinf(ph - w);       // sample n-1
+    y2[i] = sinf(ph - 2.0f * w); // sample n-2
+  }
+  silence(leadMs);
+  size_t left = (size_t)(durMs * AUDIO_SAMPLE_RATE / 1000.0f);
+  while (left) {
+    size_t c = left < TX_AFSK_BLOCK_SAMPLES ? left : TX_AFSK_BLOCK_SAMPLES;
+    for (size_t j = 0; j < c; j++) {
+      float acc = 0;
+      for (int i = 0; i < N; i++) {
+        float y = k2[i] * y1[i] - y2[i];
+        y2[i] = y1[i];
+        y1[i] = y;
+        acc += y;
+      }
+      blk[j] = (int16_t)(acc * amp);
+    }
+    out.write((const uint8_t *)blk, c * sizeof(int16_t));
+    esp_task_wdt_reset();
+    left -= c;
+  }
+  silence(tailMs);
+}
+
+// Calibration: a continuous-phase sine whose amplitude steps through amp[i] (fraction of full scale) for ms[i] each.
+void processTxSweep(float hz, const float *amp, const uint16_t *ms, size_t steps, float leadMs, float tailMs) {
+  if (!txStreamConfigured) return;
+  int16_t blk[TX_AFSK_BLOCK_SAMPLES];
+  auto silence = [&](float len) {
+    size_t left = (size_t)(len * AUDIO_SAMPLE_RATE / 1000.0f);
+    memset(blk, 0, sizeof(blk));
+    while (left) {
+      size_t c = left < TX_AFSK_BLOCK_SAMPLES ? left : TX_AFSK_BLOCK_SAMPLES;
+      out.write((const uint8_t *)blk, c * sizeof(int16_t));
+      esp_task_wdt_reset();
+      left -= c;
+    }
+  };
+  silence(leadMs);
+  const float inc = 2.0f * (float)M_PI * hz / (float)AUDIO_SAMPLE_RATE;
+  float ph = 0;
+  for (size_t k = 0; k < steps; k++) {
+    size_t left = (size_t)((float)ms[k] * AUDIO_SAMPLE_RATE / 1000.0f);
+    while (left) {
+      size_t c = left < TX_AFSK_BLOCK_SAMPLES ? left : TX_AFSK_BLOCK_SAMPLES;
+      for (size_t i = 0; i < c; i++) {
+        blk[i] = (int16_t)(sinf(ph) * amp[k] * 32767.0f);
+        ph += inc;
+        if (ph > 2.0f * (float)M_PI) ph -= 2.0f * (float)M_PI;
+      }
+      out.write((const uint8_t *)blk, c * sizeof(int16_t));
+      esp_task_wdt_reset();
+      left -= c;
+    }
+  }
+  silence(tailMs);
+}
+#endif
 
 void processTxDigital(uint8_t *src, size_t len) {
   if (!src || len != freedv2400b::PAYLOAD_BYTES || !txStreamConfigured) return;

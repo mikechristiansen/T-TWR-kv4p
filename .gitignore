@@ -7,3 +7,5 @@ firmware/compile_commands.json
 docs/IDEAS.md
 docs/PORT_PLAN.md
 docs/HARDWARE.md
+firmware/kv4p_ht_esp32_wroom_32/clipData.h
+__pycache__/

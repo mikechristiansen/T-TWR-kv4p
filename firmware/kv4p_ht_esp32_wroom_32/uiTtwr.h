@@ -207,6 +207,10 @@ static void ttwrPwrKeyPoll(uint32_t now) {
   if (pressed && !fired && now - t0 >= TTWR_PWR_HOLD_MS) { fired = true; ttwrPwrHoldEvent = true; }
 }
 
+// Set by the txcal/txclip console tests, which run inside the console handler and block the main loop (so the normal
+// "TX" snapshot is never published while they key the radio).
+static volatile bool ttwrTestKeyed = false;
+
 static void ttwrUiTaskFn(void *) {
 #if TTWR_GPS_ENABLE
   Serial2.begin(9600, SERIAL_8N1, TTWR_PIN_GNSS_RX, TTWR_PIN_GNSS_TX);
@@ -214,6 +218,10 @@ static void ttwrUiTaskFn(void *) {
   uint32_t lastDraw = 0, lastBatt = 0;
   int battPct = -1;
   bool charging = false;
+  // While keyed the OLED redraw (an I2C burst every 250 ms) and the PMU battery poll are audible on the air as a 4 Hz tick
+  // (measured on the SDR: a 40 ms burst every 250 ms, gone with the redraw paused). So the screen is drawn once at the start
+  // of a transmission (before the module's audio path opens, about 0.9 s after carrier-on) and left alone until it ends.
+  bool drewKeyed = false;
   for (;;) {
 #if TTWR_GPS_ENABLE
     while (Serial2.available()) ttwrGps.encode(Serial2.read());
@@ -221,7 +229,7 @@ static void ttwrUiTaskFn(void *) {
     ttwrRouteApply();
     uint32_t now = millis();
     ttwrPwrKeyPoll(now);
-    if (now - lastBatt >= 2000) {
+    if (!drewKeyed && now - lastBatt >= 2000) {
       lastBatt = now;
       battPct = ttwrBatteryPercent();
       charging = ttwrIsCharging();
@@ -234,9 +242,13 @@ static void ttwrUiTaskFn(void *) {
       portENTER_CRITICAL(&ttwrUiMux);
       s = ttwrUiShared;
       portEXIT_CRITICAL(&ttwrUiMux);
-      ttwrUiPixel(s, battPct, charging, now);
-      bool fix = ttwrGps.location.isValid() && ttwrGps.location.age() < 5000;
-      ttwrUiRender(s, battPct, charging, fix, (int)ttwrGps.satellites.value());
+      bool keyed = s.mode == UI_TX || s.localTx || ttwrTestKeyed;
+      if (!(keyed && drewKeyed)) {   // keyed and already drawn: leave the screen and the I2C bus alone
+        ttwrUiPixel(s, battPct, charging, now);
+        bool fix = ttwrGps.location.isValid() && ttwrGps.location.age() < 5000;
+        ttwrUiRender(s, battPct, charging, fix, (int)ttwrGps.satellites.value());
+        drewKeyed = keyed;
+      }
     }
     vTaskDelay(pdMS_TO_TICKS(20));
   }

@@ -610,6 +610,9 @@ static bool installTxDriverForKey() {
   return txInstalled;
 }
 
+// Bring-up: run the TX audio path with PTT held off (no carrier). Set only for the duration of one console command.
+static bool ttwrNoRf = false;
+
 void setMode(Mode newMode) {
   if (mode == newMode) {
     return;
@@ -645,7 +648,7 @@ void setMode(Mode newMode) {
       txStartTime = millis();
       txWatchDog.reset(txStartTime);
 #ifndef KV4P_BENCH_NO_RF
-      digitalWrite(hw.pins.pinPtt, LOW);
+      if (!ttwrNoRf) digitalWrite(hw.pins.pinPtt, LOW);
 #endif
       txPlayoutBegin((desiredState.flags & HOST_STATE_PTT_REQUESTED) != 0);
       bleKissStream.resetRxGapStats();
@@ -830,6 +833,8 @@ void setup() {
   ledSetup();
 #ifdef BOARD_TTWR_REV21
   ttwrUiBegin();
+  txVoiceComp.set(TTWR_TX_COMP_CEILING, 0.0f);
+  txVoiceHpf.set(TTWR_TX_HPF_HZ);
   ttwrInputBegin();
   ttwrStage = 7;
 #endif
@@ -930,6 +935,14 @@ void radioModuleFound() {
   }
   sa818.volume(ttwrRadioVolume());
   sa818.filters(false, false, false);
+#ifdef BOARD_TTWR_REV21
+  // Tail elimination off. With it on (the module default) the SA868 holds the carrier up for about 400 ms after
+  // PTT is released, which stretched every transmission (measured: carrier 760 ms for a 363 ms key). Undocumented
+  // in the datasheet; the APRS_T-TWR2_1 project sets it too.
+  while (RadioSerial.available()) RadioSerial.read();
+  RadioSerial.print("AT+SETTAIL=0\r\n");
+  { uint32_t t0 = millis(); while (millis() - t0 < 150) { while (RadioSerial.available()) RadioSerial.read(); delay(1); } }
+#endif
 }
 
 // A module that was not found at boot, or that stopped answering, is looked
@@ -1476,7 +1489,119 @@ static uint8_t ttwrConLen = 0;
 static void ttwrConStatus() {
   Serial.printf("mode=%d host(usb=%d ble=%d) route(done=%d override=%d)\r\n", (int)mode, ttwrUsbHostActive(), protocolHasBleSession(), (int)ttwrRouteDone, (int)ttwrRouteOverride);
   Serial.printf("radio=%d rx=%.4f tx=%.4f sq=%u vol=%u rssi=%u power=%s\r\n", (int)radioModuleStatus, appliedState.freq_rx, appliedState.freq_tx, desiredState.squelch, hw.volume, latestRssi, wantHighPower() ? "high" : "low");
+  { uint16_t d = desiredFilterFlags(), ap = appliedState.flags & (HOST_STATE_FILTER_PRE | HOST_STATE_FILTER_HIGH | HOST_STATE_FILTER_LOW);
+    Serial.printf("filters desired pre=%d hi=%d lo=%d | applied pre=%d hi=%d lo=%d (known=%d) | sent AT+SETFILTER=%d,1,1\r\n",
+                  !!(d & HOST_STATE_FILTER_PRE), !!(d & HOST_STATE_FILTER_HIGH), !!(d & HOST_STATE_FILTER_LOW),
+                  !!(ap & HOST_STATE_FILTER_PRE), !!(ap & HOST_STATE_FILTER_HIGH), !!(ap & HOST_STATE_FILTER_LOW),
+                  (int)filtersApplied, (d & HOST_STATE_FILTER_PRE) ? 0 : 1); }
   Serial.printf("batt=%dmV charging=%d adcOverruns=%lu txgain=%.2f loopStage=%u heap=%u psram=%u\r\n", (int)ttwrBattMvShared, (int)ttwrChargingShared, (unsigned long)in.overrunCount(), txGain, (unsigned)ttwrLoopStage, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+}
+
+// ---- TX calibration (console `txcal`) ----
+// A steady 1 kHz sine, or an amplitude sweep, through the same TX path as voice. Used with an SDR to measure deviation
+// against drive. The SA868 mic path is very sensitive (about +-1.8 kHz at 0.027 of full scale) and compresses (roughly a
+// square-root law), so set voice gains by measured deviation.
+static float ttwrCalPeak = 0.027f;
+static float ttwrCalDurMs = 1000.0f;  // length of the steady test audio (sine/dc/multi); console option "dur <ms>"
+static float ttwrCalLeadMs = 100.0f;  // silence between keying and the first test audio
+// Common keying sequence: audio route to the radio mic, then key. false = not keyed.
+static bool ttwrTxCalBegin() {
+  if (radioModuleStatus != RADIO_MODULE_FOUND || !radioConfigApplied || mode == MODE_TX || ttwrLocalTx) {
+    Serial.print("radio not ready to transmit\r\n");
+    return false;
+  }
+  ttwrRequestRoute(false);   // ESP audio -> radio mic; the speaker amp goes to the (silent) ESP
+  for (int i = 0; i < 60 && ttwrRouteDone != 0; i++) { delay(5); esp_task_wdt_reset(); }
+  if (ttwrRouteDone != 0) { Serial.print("audio route did not switch\r\n"); return false; }
+  ttwrTestKeyed = true;      // tell the display task to leave the I2C bus alone while keyed
+  delay(300);                // let it finish its last redraw before audio starts
+  if (!attemptKey(ax25KeyPolicy, "txcal", ", dropping the test")) { ttwrTestKeyed = false; Serial.print("key refused\r\n"); return false; }
+  return true;
+}
+static void ttwrTxCalEnd() {
+  ttwrTestKeyed = false;
+  ax25KeyPolicy.endEpisode();
+  setMode(rxIdleMode());
+  reconcileDesiredState(false);
+}
+
+// sine: 1 kHz sine, 1 s.   sweep: 1 kHz sine, amplitude steps 0.12 (1 s) then 0.06/0.03/0.015/0.008/0.004 (300 ms each).
+// Level = peak as a fraction of full scale. Keys the radio unless "dry"; "norf" runs the audio path with PTT held off.
+static bool ttwrTxCal(const char *kind, float peak, bool dry, bool noRf) {
+  bool sweep = !strcmp(kind, "sweep"), dc = !strcmp(kind, "dc"), multi = !strcmp(kind, "multi");
+  if (!sweep && !dc && !multi && strcmp(kind, "sine")) { Serial.print("usage: txcal sine|sweep|dc|multi [peak 0.001-0.9] [dry|norf] [lead ms]  (dc: constant level, 0 allowed)\r\n"); return false; }
+  Serial.printf("txcal %s: %s, peak %.3f%s%s\r\n", kind, sweep ? "1 kHz sine, steps 0.12 (1000 ms) then 0.06/0.03/0.015/0.008/0.004 (300 ms each)" : dc ? "constant level, 2000 ms" : multi ? "21 tones 310-2936 Hz (peak arg = total rms), 2000 ms" : "1 kHz sine, 1000 ms", peak, dry ? " (dry run, not keyed)" : "", noRf ? " [NO RF: PTT held off]" : "");
+  if (dry) return true;
+  ttwrNoRf = noRf;
+  if (!ttwrTxCalBegin()) { ttwrNoRf = false; return false; }
+  const size_t leadS = (size_t)(ttwrCalLeadMs * AUDIO_SAMPLE_RATE / 1000.0f), tailS = (size_t)(TX_AFSK_TAIL_SILENCE_MS * AUDIO_SAMPLE_RATE / 1000.0f);
+  size_t total;
+  int64_t t0 = esp_timer_get_time();
+  if (sweep) {
+    static const float amps[] = {0.12f, 0.06f, 0.03f, 0.015f, 0.008f, 0.004f};
+    static const uint16_t durs[] = {1000, 300, 300, 300, 300, 300};
+    total = leadS + (size_t)(2500.0f * AUDIO_SAMPLE_RATE / 1000.0f) + tailS;
+    processTxSweep(1000.0f, amps, durs, 6, ttwrCalLeadMs, TX_AFSK_TAIL_SILENCE_MS);
+  } else if (multi) {
+    total = leadS + (size_t)(ttwrCalDurMs * AUDIO_SAMPLE_RATE / 1000.0f) + tailS;
+    processTxMulti(peak, ttwrCalDurMs, ttwrCalLeadMs, TX_AFSK_TAIL_SILENCE_MS);
+  } else if (dc) {
+    total = leadS + (size_t)(ttwrCalDurMs * AUDIO_SAMPLE_RATE / 1000.0f) + tailS;
+    processTxDc(peak, ttwrCalDurMs, ttwrCalLeadMs, TX_AFSK_TAIL_SILENCE_MS);
+  } else {
+    total = leadS + (size_t)(ttwrCalDurMs * AUDIO_SAMPLE_RATE / 1000.0f) + tailS;
+    processTxTone(1000.0f, peak, ttwrCalDurMs, ttwrCalLeadMs, TX_AFSK_TAIL_SILENCE_MS);
+  }
+  int64_t t1 = esp_timer_get_time();
+  ttwrTxCalEnd();
+  ttwrNoRf = false;
+  float ms = (t1 - t0) / 1000.0f;
+  Serial.printf("txcal sent: %u samples written in %.1f ms => effective TX sample rate %.2f kHz (nominal %.1f, I2S set to %u Hz)\r\n",
+                (unsigned)total, ms, total / ms, AUDIO_SAMPLE_RATE / 1000.0f, (unsigned)(ttwrTxRateHz ? ttwrTxRateHz : AUDIO_SAMPLE_RATE));
+  return true;
+}
+
+#if __has_include("clipData.h")
+#include "clipData.h"
+#define TTWR_HAVE_CLIP 1
+#endif
+// txclip pcm|adpcm [dry|norf] [lead ms]: a fixed 2.9 s speech clip (tools/clip/make_clip.py) sent through the same chain as
+// PgPilot audio. "pcm" writes the 16-bit samples after the decoder; "adpcm" sends the same clip as 128-byte IMA blocks
+// through the real decoder. Everything downstream (compressor, low-pass, upsampler, PDM, module) is identical.
+static bool ttwrTxClip(bool adpcm, bool dry, bool noRf) {
+#ifndef TTWR_HAVE_CLIP
+  Serial.print("txclip: no clipData.h in this build (run tools/clip/make_clip.py)\r\n");
+  return false;
+#else
+  Serial.printf("txclip %s: %u blocks (%.2f s), lead %.0f ms, txcomp %s, txlpf %.0f%s%s\r\n", adpcm ? "adpcm" : "pcm", (unsigned)CLIP_BLOCKS,
+                CLIP_BLOCKS * 249 / 16000.0f, ttwrCalLeadMs, txVoiceComp.ceilingFrac() > 0 ? "on" : "off", txVoiceFilter.cutoffHz(),
+                dry ? " (dry run, not keyed)" : "", noRf ? " [NO RF: PTT held off]" : "");
+  if (dry) return true;
+  ttwrNoRf = noRf;
+  if (!ttwrTxCalBegin()) { ttwrNoRf = false; return false; }
+  txVoiceComp.resetState();
+  txVoiceHpf.resetState();
+  uint32_t badBefore = txAdpcmDecoder.badBlocks, goodBefore = txAdpcmDecoder.goodBlocks;
+  uint64_t bytesBefore = txOutCounter.bytes;
+  int64_t t0 = esp_timer_get_time();
+  static int16_t z[249];
+  memset(z, 0, sizeof(z));
+  size_t leadBlocks = (size_t)(ttwrCalLeadMs * 16.0f / 249.0f + 0.5f), tailBlocks = (size_t)(400.0f * 16.0f / 249.0f + 0.5f);
+  for (size_t i = 0; i < leadBlocks; i++) { txVoiceHpf.write((const uint8_t *)z, sizeof(z)); esp_task_wdt_reset(); }
+  for (uint32_t b = 0; b < CLIP_BLOCKS; b++) {
+    if (adpcm) { txAdpcmDecoder.realign(); txDecodeStream.write(CLIP_ADPCM + b * 128, 128); }
+    else txVoiceHpf.write((const uint8_t *)(CLIP_PCM + b * 249), 249 * sizeof(int16_t));
+    esp_task_wdt_reset();
+  }
+  for (size_t i = 0; i < tailBlocks; i++) { txVoiceHpf.write((const uint8_t *)z, sizeof(z)); esp_task_wdt_reset(); }
+  int64_t t1 = esp_timer_get_time();
+  ttwrTxCalEnd();
+  ttwrNoRf = false;
+  Serial.printf("txclip sent: %.1f ms, %lu bytes out at 48k, adpcm blocks good %lu bad %lu, comp gain range %.1f..%.1f dB\r\n", (t1 - t0) / 1000.0f,
+                (unsigned long)(txOutCounter.bytes - bytesBefore), (unsigned long)(txAdpcmDecoder.goodBlocks - goodBefore),
+                (unsigned long)(txAdpcmDecoder.badBlocks - badBefore), txVoiceComp.minGainDb(), txVoiceComp.maxGainDb());
+  return true;
+#endif
 }
 
 static void ttwrConExec(char *line) {
@@ -1514,6 +1639,42 @@ static void ttwrConExec(char *line) {
     Serial.printf("%d device(s)\r\n", n);
     return;
   }
+  if (cmd && !strcmp(cmd, "txrate")) {
+    // txrate <Hz> sets the TX I2S/PDM sample rate for the next key-down (0 = nominal). With no argument it shows it.
+    if (arg) { long v = atol(arg); ttwrTxRateHz = (v >= 30000 && v <= 60000) ? (uint32_t)v : 0; }
+    Serial.printf("txrate=%u Hz (0 = nominal %u)\r\n", (unsigned)ttwrTxRateHz, (unsigned)AUDIO_SAMPLE_RATE);
+    return;
+  }
+  if (cmd && !strcmp(cmd, "txclip")) {
+    if (!arg || (strcmp(arg, "pcm") && strcmp(arg, "adpcm"))) { Serial.print("usage: txclip pcm|adpcm [dry|norf] [lead ms]  (keys the radio unless dry/norf)\r\n"); return; }
+    bool adpcm = !strcmp(arg, "adpcm"), dry = false, noRf = false;
+    ttwrCalLeadMs = 1000.0f;
+    for (char *t = strtok(nullptr, " "); t; t = strtok(nullptr, " ")) {
+      if (!strcmp(t, "dry")) dry = true;
+      else if (!strcmp(t, "norf")) noRf = true;
+      else if (!strcmp(t, "lead")) { char *v = strtok(nullptr, " "); float l = v ? atof(v) : 0; if (l >= 0 && l <= 3000) ttwrCalLeadMs = l; }
+    }
+    ttwrTxClip(adpcm, dry, noRf);
+    return;
+  }
+  if (cmd && !strcmp(cmd, "txcal")) {
+    // txcal sine|sweep [peak 0.001-0.9] [dry|norf]   Keys the radio unless "dry" or "norf"!
+    if (!arg) { Serial.print("usage: txcal sine|sweep [peak 0.001-0.9] [dry|norf]\r\n"); return; }
+    char kind[8]; strncpy(kind, arg, sizeof(kind) - 1); kind[sizeof(kind) - 1] = 0;
+    float peak = ttwrCalPeak;
+    bool dry = false, noRf = false;
+    ttwrCalLeadMs = 100.0f;
+    ttwrCalDurMs = 1000.0f;
+    for (char *t = strtok(nullptr, " "); t; t = strtok(nullptr, " ")) {
+      if (!strcmp(t, "dry")) dry = true;
+      else if (!strcmp(t, "norf")) noRf = true;
+      else if (!strcmp(t, "dur")) { char *v = strtok(nullptr, " "); float d = v ? atof(v) : 0; if (d >= 200 && d <= 15000) ttwrCalDurMs = d; }
+      else if (!strcmp(t, "lead")) { char *v = strtok(nullptr, " "); float l = v ? atof(v) : 0; if (l >= 0 && l <= 3000) ttwrCalLeadMs = l; }
+      else if ((t[0] >= '0' && t[0] <= '9') || t[0] == '.') { float v = atof(t); if (v >= 0.0f && v <= 0.9f && (v >= 0.001f || !strcmp(kind, "dc"))) peak = v; }
+    }
+    ttwrTxCal(kind, peak, dry, noRf);
+    return;
+  }
   if (cmd && !strcmp(cmd, "pmukey")) {
     // Read-only: how the AXP2101 power key (the PWR button) is configured. Debug only (shares the I2C bus with the UI task).
     auto rd = [](uint8_t reg) -> int {
@@ -1540,9 +1701,13 @@ static void ttwrConExec(char *line) {
   }
   if (cmd == nullptr) return;
   if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) {
-    Serial.print("commands: status | level | rxgain <x> | postgain <x> | at <AT cmd> | i2c | route auto|host|std | aldo3 0|1 | tone <hz>|off | txgain <0.1-2> | dl | reboot\r\n");
+    Serial.print("commands: status | filt | txcal | txclip | txrate | txhpf | txcomp | txlpf | txgate | level | rxgain <x> | postgain <x> | at <AT cmd> | i2c | route auto|host|std | aldo3 0|1 | tone <hz>|off | txgain <0.1-2> | dl | reboot\r\n");
   } else if (!strcmp(cmd, "status")) {
     ttwrConStatus();
+  } else if (!strcmp(cmd, "filt")) {
+    // Re-send AT+SETFILTER=1,1,1 (pre-emphasis, high-pass, low-pass all bypassed) and report the module's answer.
+    bool ok = sa818Command([&] { drainRadioSerial(); return sa818.filters(false, false, false); }, DEVICE_STATE_ERROR_FILTERS_FAILED);
+    Serial.printf("AT+SETFILTER=1,1,1 -> %s\r\n", ok ? "module acknowledged (all filters bypassed)" : "FAILED");
   } else if (!strcmp(cmd, "route") && arg) {
     ttwrRouteOverride = !strcmp(arg, "host") ? 0 : !strcmp(arg, "std") ? 1 : -1;
     Serial.printf("route override=%d (-1 auto, 0 host, 1 standalone)\r\n", (int)ttwrRouteOverride);
@@ -1552,6 +1717,27 @@ static void ttwrConExec(char *line) {
   } else if (!strcmp(cmd, "tone") && arg) {
     if (!strcmp(arg, "off")) { noTone(TTWR_PIN_SPK_PWM); pinMode(TTWR_PIN_SPK_PWM, OUTPUT); digitalWrite(TTWR_PIN_SPK_PWM, LOW); Serial.print("tone off\r\n"); }
     else { pinMode(TTWR_PIN_SPK_PWM, OUTPUT); tone(TTWR_PIN_SPK_PWM, atoi(arg)); Serial.printf("tone %d Hz on GPIO%d (needs ALDO3=1 to reach the speaker)\r\n", atoi(arg), TTWR_PIN_SPK_PWM); }
+  } else if (!strcmp(cmd, "txcomp")) {
+    if (arg && strcmp(arg, "reset")) { char *a2 = strtok(nullptr, " "); char *a3 = a2 ? strtok(nullptr, " ") : nullptr; txVoiceComp.set((float)atof(arg), a2 ? (float)atof(a2) : 0.0f, a3 ? (float)atof(a3) : 0.0f); }
+    Serial.printf("txcomp ceiling=%.4f rmsRatio=%.2f (0 = off)  gain now %.1f dB, range %.1f..%.1f dB\r\n", txVoiceComp.ceilingFrac(), txVoiceComp.rmsRatioNow(), txVoiceComp.gainDb(), txVoiceComp.minGainDb(), txVoiceComp.maxGainDb());
+    txVoiceComp.resetStats();
+  } else if (!strcmp(cmd, "txgate")) {
+    // txgate [0|1] | txgate <hangMs> <quietLevel> <wakeLevel>: stop the PDM output during digital silence (see PdmSilenceGate)
+    if (arg) {
+      if (!strcmp(arg, "0") || !strcmp(arg, "1")) txPdmGate.enabled = atoi(arg) != 0;
+      else { char *a2 = strtok(nullptr, " "); char *a3 = a2 ? strtok(nullptr, " ") : nullptr;
+             int h = atoi(arg); if (h >= 20 && h <= 5000) txPdmGate.hangMs = (uint32_t)h;
+             if (a2) txPdmGate.quietLevel = atoi(a2); if (a3) txPdmGate.wakeLevel = atoi(a3); }
+    }
+    Serial.printf("txgate %s hang=%u ms quiet<=%d wake>=%d | stopped now=%d pauses=%u resumes=%u stopped total=%.1f s lastPeak=%d\r\n",
+                  txPdmGate.enabled ? "on" : "off", (unsigned)txPdmGate.hangMs, txPdmGate.quietLevel, txPdmGate.wakeLevel,
+                  (int)txPdmGate.isStopped(), (unsigned)txPdmGate.pauses, (unsigned)txPdmGate.resumes, txPdmGate.stoppedUs / 1e6, txPdmGate.lastPeak);
+  } else if (!strcmp(cmd, "txhpf")) {
+    if (arg) txVoiceHpf.set((float)atof(arg));
+    Serial.printf("txhpf=%.0f Hz (0 = off; 60..1000, 4th-order Butterworth ahead of the compressor)\r\n", txVoiceHpf.cutoffHz());
+  } else if (!strcmp(cmd, "txlpf")) {
+    if (arg) txVoiceFilter.set((float)atof(arg));
+    Serial.printf("txlpf=%.0f Hz (0 = off)\r\n", txVoiceFilter.cutoffHz());
   } else if (!strcmp(cmd, "txgain") && arg) {
     float g = atof(arg);
     if (g >= 0.05f && g <= 4.0f) { txGain = g; Serial.printf("txgain=%.2f\r\n", txGain); } else Serial.print("txgain 0.05..4\r\n");
