@@ -30,6 +30,20 @@ Upstream firmware targets the ESP32-WROOM-32 kv4p board. This fork adds, in `fir
   ADC overflow hang, host-mode audio levels (radio volume plus digital gain), and a soft
   squelch latch that left the squelch open in standalone mode.
 
+### Transmit audio quality (PgPilot)
+
+Audio sent from the app to the SA868 was grainy and noisy. Measured against an SDR, these changes improve it:
+
+- **250 Hz high-pass ahead of a compressor/limiter** (ceiling 0.02 of full scale, just below the module's own limiter):
+  about 4 dB more speech level for the same deviation, and loud syllables are no longer hard-clipped by the module.
+- **PDM silence gate**: the ESP32-S3's one-bit audio output is stopped while the voice is silent, which removes about 16 dB
+  of idle hiss and the 1 kHz-family tones it makes. It leaves one short tick before the first word after a pause.
+- **TX clock correction** for the S3's PDM clock, and the module's transmit tail turned off.
+- **Quiet display while keyed**: the OLED redraw was audible on the air as a 4 Hz tick; the screen is now drawn once at key-down.
+
+All of it is adjustable from the USB console (`txhpf`, `txcomp`, `txgate`, `txlpf`, `txrate`) and measured with the built-in
+`txcal` / `txclip` tools. A faint 10.9 kHz tone remains; it is in the module or board, not the audio path.
+
 ## Documentation
 
 - [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) – buttons, modes, display, pixel colours, console, flashing
