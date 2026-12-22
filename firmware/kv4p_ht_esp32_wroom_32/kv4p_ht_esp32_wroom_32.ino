@@ -420,7 +420,12 @@ void applyFilterFlags() {
   uint16_t filterFlags = desiredFilterFlags();
   if (!sa818Command([&] {
         drainRadioSerial();
+#ifdef BOARD_TTWR_REV21
+        (void)filterFlags;
+        return sa818.filters(false, false, false);   // as upstream kv4p: module filters bypassed, pre-emphasis is done here
+#else
         return sa818.filters((filterFlags & HOST_STATE_FILTER_PRE), false, false);
+#endif
       }, DEVICE_STATE_ERROR_FILTERS_FAILED)) {
     return;  // filtersApplied stays false, so the change is applied once the module answers.
   }
@@ -833,8 +838,7 @@ void setup() {
   ledSetup();
 #ifdef BOARD_TTWR_REV21
   ttwrUiBegin();
-  txVoiceComp.set(TTWR_TX_COMP_CEILING, 0.0f);
-  txVoiceHpf.set(TTWR_TX_HPF_HZ);
+  txVoicePreEmphasisEffect.setActive(true);
   ttwrInputBegin();
   ttwrStage = 7;
 #endif
@@ -1567,39 +1571,37 @@ static bool ttwrTxCal(const char *kind, float peak, bool dry, bool noRf) {
 #endif
 // txclip pcm|adpcm [dry|norf] [lead ms]: a fixed 2.9 s speech clip (tools/clip/make_clip.py) sent through the same chain as
 // PgPilot audio. "pcm" writes the 16-bit samples after the decoder; "adpcm" sends the same clip as 128-byte IMA blocks
-// through the real decoder. Everything downstream (compressor, low-pass, upsampler, PDM, module) is identical.
+// through the real decoder. Everything downstream (pre-emphasis, low-pass, upsampler, PDM, module) is identical.
 static bool ttwrTxClip(bool adpcm, bool dry, bool noRf) {
 #ifndef TTWR_HAVE_CLIP
   Serial.print("txclip: no clipData.h in this build (run tools/clip/make_clip.py)\r\n");
   return false;
 #else
-  Serial.printf("txclip %s: %u blocks (%.2f s), lead %.0f ms, txcomp %s, txlpf %.0f%s%s\r\n", adpcm ? "adpcm" : "pcm", (unsigned)CLIP_BLOCKS,
-                CLIP_BLOCKS * 249 / 16000.0f, ttwrCalLeadMs, txVoiceComp.ceilingFrac() > 0 ? "on" : "off", txVoiceFilter.cutoffHz(),
+  Serial.printf("txclip %s: %u blocks (%.2f s), lead %.0f ms, txpre %d, txlpf %.0f%s%s\r\n", adpcm ? "adpcm" : "pcm", (unsigned)CLIP_BLOCKS,
+                CLIP_BLOCKS * 249 / 16000.0f, ttwrCalLeadMs, (int)txVoicePreEmphasisEffect.active(), txVoiceFilter.cutoffHz(),
                 dry ? " (dry run, not keyed)" : "", noRf ? " [NO RF: PTT held off]" : "");
   if (dry) return true;
   ttwrNoRf = noRf;
   if (!ttwrTxCalBegin()) { ttwrNoRf = false; return false; }
-  txVoiceComp.resetState();
-  txVoiceHpf.resetState();
   uint32_t badBefore = txAdpcmDecoder.badBlocks, goodBefore = txAdpcmDecoder.goodBlocks;
   uint64_t bytesBefore = txOutCounter.bytes;
   int64_t t0 = esp_timer_get_time();
   static int16_t z[249];
   memset(z, 0, sizeof(z));
   size_t leadBlocks = (size_t)(ttwrCalLeadMs * 16.0f / 249.0f + 0.5f), tailBlocks = (size_t)(400.0f * 16.0f / 249.0f + 0.5f);
-  for (size_t i = 0; i < leadBlocks; i++) { txVoiceHpf.write((const uint8_t *)z, sizeof(z)); esp_task_wdt_reset(); }
+  for (size_t i = 0; i < leadBlocks; i++) { txVoiceFilter.write((const uint8_t *)z, sizeof(z)); esp_task_wdt_reset(); }
   for (uint32_t b = 0; b < CLIP_BLOCKS; b++) {
     if (adpcm) { txAdpcmDecoder.realign(); txDecodeStream.write(CLIP_ADPCM + b * 128, 128); }
-    else txVoiceHpf.write((const uint8_t *)(CLIP_PCM + b * 249), 249 * sizeof(int16_t));
+    else txVoiceFilter.write((const uint8_t *)(CLIP_PCM + b * 249), 249 * sizeof(int16_t));
     esp_task_wdt_reset();
   }
-  for (size_t i = 0; i < tailBlocks; i++) { txVoiceHpf.write((const uint8_t *)z, sizeof(z)); esp_task_wdt_reset(); }
+  for (size_t i = 0; i < tailBlocks; i++) { txVoiceFilter.write((const uint8_t *)z, sizeof(z)); esp_task_wdt_reset(); }
   int64_t t1 = esp_timer_get_time();
   ttwrTxCalEnd();
   ttwrNoRf = false;
-  Serial.printf("txclip sent: %.1f ms, %lu bytes out at 48k, adpcm blocks good %lu bad %lu, comp gain range %.1f..%.1f dB\r\n", (t1 - t0) / 1000.0f,
+  Serial.printf("txclip sent: %.1f ms, %lu bytes out at 48k, adpcm blocks good %lu bad %lu\r\n", (t1 - t0) / 1000.0f,
                 (unsigned long)(txOutCounter.bytes - bytesBefore), (unsigned long)(txAdpcmDecoder.goodBlocks - goodBefore),
-                (unsigned long)(txAdpcmDecoder.badBlocks - badBefore), txVoiceComp.minGainDb(), txVoiceComp.maxGainDb());
+                (unsigned long)(txAdpcmDecoder.badBlocks - badBefore));
   return true;
 #endif
 }
@@ -1713,7 +1715,7 @@ static void ttwrConExec(char *line) {
   }
   if (cmd == nullptr) return;
   if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) {
-    Serial.print("commands: status | filt | txcal | txclip | txrate | txhpf | txcomp | txlpf | txgate | level | rxgain <x> | postgain <x> | at <AT cmd> | i2c | route auto|host|std | aldo3 0|1 | tone <hz>|off | txgain <0.1-2> | dl | reboot\r\n");
+    Serial.print("commands: status | filt | txcal | txclip | txrate | txpre | txlpf | level | rxgain <x> | postgain <x> | at <AT cmd> | i2c | route auto|host|std | aldo3 0|1 | tone <hz>|off | txgain <0.1-2> | dl | reboot\r\n");
   } else if (!strcmp(cmd, "status")) {
     ttwrConStatus();
   } else if (!strcmp(cmd, "filt")) {
@@ -1729,24 +1731,9 @@ static void ttwrConExec(char *line) {
   } else if (!strcmp(cmd, "tone") && arg) {
     if (!strcmp(arg, "off")) { noTone(TTWR_PIN_SPK_PWM); pinMode(TTWR_PIN_SPK_PWM, OUTPUT); digitalWrite(TTWR_PIN_SPK_PWM, LOW); Serial.print("tone off\r\n"); }
     else { pinMode(TTWR_PIN_SPK_PWM, OUTPUT); tone(TTWR_PIN_SPK_PWM, atoi(arg)); Serial.printf("tone %d Hz on GPIO%d (needs ALDO3=1 to reach the speaker)\r\n", atoi(arg), TTWR_PIN_SPK_PWM); }
-  } else if (!strcmp(cmd, "txcomp")) {
-    if (arg && strcmp(arg, "reset")) { char *a2 = strtok(nullptr, " "); char *a3 = a2 ? strtok(nullptr, " ") : nullptr; txVoiceComp.set((float)atof(arg), a2 ? (float)atof(a2) : 0.0f, a3 ? (float)atof(a3) : 0.0f); }
-    Serial.printf("txcomp ceiling=%.4f rmsRatio=%.2f (0 = off)  gain now %.1f dB, range %.1f..%.1f dB\r\n", txVoiceComp.ceilingFrac(), txVoiceComp.rmsRatioNow(), txVoiceComp.gainDb(), txVoiceComp.minGainDb(), txVoiceComp.maxGainDb());
-    txVoiceComp.resetStats();
-  } else if (!strcmp(cmd, "txgate")) {
-    // txgate [0|1] | txgate <hangMs> <quietLevel> <wakeLevel>: stop the PDM output during digital silence (see PdmSilenceGate)
-    if (arg) {
-      if (!strcmp(arg, "0") || !strcmp(arg, "1")) txPdmGate.enabled = atoi(arg) != 0;
-      else { char *a2 = strtok(nullptr, " "); char *a3 = a2 ? strtok(nullptr, " ") : nullptr;
-             int h = atoi(arg); if (h >= 20 && h <= 5000) txPdmGate.hangMs = (uint32_t)h;
-             if (a2) txPdmGate.quietLevel = atoi(a2); if (a3) txPdmGate.wakeLevel = atoi(a3); }
-    }
-    Serial.printf("txgate %s hang=%u ms quiet<=%d wake>=%d | stopped now=%d pauses=%u resumes=%u stopped total=%.1f s lastPeak=%d\r\n",
-                  txPdmGate.enabled ? "on" : "off", (unsigned)txPdmGate.hangMs, txPdmGate.quietLevel, txPdmGate.wakeLevel,
-                  (int)txPdmGate.isStopped(), (unsigned)txPdmGate.pauses, (unsigned)txPdmGate.resumes, txPdmGate.stoppedUs / 1e6, txPdmGate.lastPeak);
-  } else if (!strcmp(cmd, "txhpf")) {
-    if (arg) txVoiceHpf.set((float)atof(arg));
-    Serial.printf("txhpf=%.0f Hz (0 = off; 60..1000, 4th-order Butterworth ahead of the compressor)\r\n", txVoiceHpf.cutoffHz());
+  } else if (!strcmp(cmd, "txpre")) {
+    if (arg) txVoicePreEmphasisEffect.setActive(atoi(arg) != 0);
+    Serial.printf("txpre=%d (TX pre-emphasis)\r\n", (int)txVoicePreEmphasisEffect.active());
   } else if (!strcmp(cmd, "txlpf")) {
     if (arg) txVoiceFilter.set((float)atof(arg));
     Serial.printf("txlpf=%.0f Hz (0 = off)\r\n", txVoiceFilter.cutoffHz());

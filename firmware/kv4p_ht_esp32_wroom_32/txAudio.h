@@ -29,8 +29,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 #include <AfskModulator.h>
 #include <FreeDv2400b.h>
-#ifdef BOARD_TTWR_REV21
-#endif
 #include "globals.h"
 #include "protocol.h"
 #include "state.h"
@@ -120,7 +118,7 @@ static_assert(TX_JITTER_CAPACITY_MS > TX_PREROLL_WIRELESS_MS, "the pre-roll must
 // slower than the clock model assumes.
 #ifdef BOARD_TTWR_REV21
 #include "voiceFilter.h"
-#include "voiceComp.h"
+#include "dsp/voiceEmphasis.h"
 #endif
 #ifdef BOARD_TTWR_REV21
 static float txGain = 1.0f;
@@ -179,113 +177,21 @@ bool txStreamConfigured = false;
 #define TTWR_TX_RATE_DEFAULT_HZ 0
 #endif
 uint32_t ttwrTxRateHz = TTWR_TX_RATE_DEFAULT_HZ;
-// T-TWR: PgPilot audio is compressed and peak-limited below the SA868's own limiter (a ceiling of 0.02 of full scale, chosen by
-// ear against 0.012/0.03/0.05 with a fixed speech clip). Without it the module hard-limits speech and adds distortion.
-// Console `txcomp 0` turns it off, `txcomp <ceiling>` retunes it. See voiceComp.h.
-#define TTWR_TX_COMP_CEILING 0.02f
 bool txDecodeStreamStarted = false;
 I2SStream out;
 AudioInfo txInfo(AUDIO_SAMPLE_RATE, 1, 16);
 AudioInfo txAudioInfo(AUDIO_WIRE_SAMPLE_RATE, 1, 16);
-#ifdef BOARD_TTWR_REV21
-// Stops the PDM output while the transmitted voice is digital silence, and restarts it on the first louder chunk.
-// Measured with the SDR (captures 18-27 to 18-29, 2026-12-21): the running PDM adds about 35-40 Hz rms of in-band idle noise
-// and a set of lines at multiples of 1 kHz that the module hears as a hiss; with the I2S driver stopped both fall to the
-// receiver floor. The pin is released to high-Z while stopped (as endI2STx does) so the AC-coupling cap sees no step.
-// The writer is still paced in real time while stopped, so the playout bookkeeping that counts bytes written against the
-// clock (txPlayoutDeficitSamples) sees the same timing as with the DMA ring draining. Console: `txgate`.
-class PdmSilenceGate : public Print {
-public:
-  explicit PdmSilenceGate(Print &target) : target(target) {}
-  size_t write(uint8_t b) override { return write(&b, 1); }
-  size_t write(const uint8_t *data, size_t len) override {
-    if (!enabled || (len & 1)) {
-      if (stopped) resume();
-      return target.write(data, len);
-    }
-    const int16_t *smp = reinterpret_cast<const int16_t *>(data);
-    size_t n = len / 2;
-    int peak = 0;
-    for (size_t i = 0; i < n; i++) {
-      int a = smp[i] < 0 ? -(int)smp[i] : (int)smp[i];
-      if (a > peak) peak = a;
-    }
-    lastPeak = peak;
-    if (!stopped) {
-      size_t w = target.write(data, len);
-      if (peak <= quietLevel) {
-        quietSamples += n;
-        if (quietSamples >= hangSamples()) pause();
-      } else {
-        quietSamples = 0;
-      }
-      return w;
-    }
-    if (peak >= wakeLevel) {
-      resume();
-      return target.write(data, len);
-    }
-    // Stopped and still quiet: consume the samples at the real playout rate instead of writing them.
-    nextUs += (int64_t)n * 1000000 / AUDIO_SAMPLE_RATE;
-    while ((int64_t)(nextUs - esp_timer_get_time()) > 1500) delay(1);
-    return len;
-  }
-  // Called when the TX driver is (re)installed: the stream starts running with no quiet history.
-  void reset() { stopped = false; quietSamples = 0; }
-  bool isStopped() const { return stopped; }
-  bool enabled = true;
-  int quietLevel = 24;      // peak (16-bit counts, after compressor and upsampler) at or below this counts as silence
-  int wakeLevel = 48;       // a chunk with peak at or above this restarts the output
-  uint32_t hangMs = 250;    // silence this long before the output is stopped
-  int lastPeak = 0;
-  uint32_t pauses = 0, resumes = 0;
-  uint64_t stoppedUs = 0;
-private:
-  size_t hangSamples() const { return (size_t)hangMs * AUDIO_SAMPLE_RATE / 1000; }
-  void pause() {
-    gpio_set_direction((gpio_num_t)hw.pins.pinAudioOut, GPIO_MODE_INPUT);   // high-Z first, then stop the peripheral
-    i2s_stop(I2S_NUM_0);
-    stopped = true;
-    pauses++;
-    stopAtUs = esp_timer_get_time();
-    nextUs = stopAtUs;
-  }
-  void resume() {
-    // Restart: zero the ring, start the peripheral, then reconnect the pin. This leaves one 1-2 ms click before the first
-    // word (the module reacting to the PDM stream appearing at its input); no restart ordering, mid-rail bias or settle delay
-    // removed it (see experiments/voice-tx-2026-12-21).
-    i2s_zero_dma_buffer(I2S_NUM_0);
-    i2s_start(I2S_NUM_0);
-    i2s_pin_config_t pins = {};
-    pins.mck_io_num = I2S_PIN_NO_CHANGE;
-    pins.bck_io_num = I2S_PIN_NO_CHANGE;
-    pins.ws_io_num = I2S_PIN_NO_CHANGE;
-    pins.data_out_num = hw.pins.pinAudioOut;
-    pins.data_in_num = I2S_PIN_NO_CHANGE;
-    i2s_set_pin(I2S_NUM_0, &pins);   // re-enables the output and routes the PDM signal back to the pin
-    stoppedUs += (uint64_t)(esp_timer_get_time() - stopAtUs);
-    resumes++;
-    stopped = false;
-    quietSamples = 0;
-  }
-  Print &target;
-  bool stopped = false;
-  size_t quietSamples = 0;
-  int64_t nextUs = 0, stopAtUs = 0;
-};
-PdmSilenceGate txPdmGate(out);
-CountingPrint txOutCounter(txPdmGate);
-#else
 CountingPrint txOutCounter(out);
-#endif
 AudioUpsampleOutput txUpsample(txOutCounter);
-VolumeMeter txVolumeMeter(txUpsample);
 #ifdef BOARD_TTWR_REV21
+// Pre-emphasis in the ESP32, by Dmitry Kaukov (dkaukov), as in upstream kv4p (same place in the chain, same coefficients). On by default: clearer on
+// air by ear. Console: `txpre`. No compressor, rumble filter or silence gate: the SA868 limits its own input.
+TxVoicePreEmphasisEffect txVoicePreEmphasisEffect;
+AudioEffectStream txVoiceEffects(txUpsample);
+VolumeMeter txVolumeMeter(txVoiceEffects);
 TxVoiceFilter txVoiceFilter(txVolumeMeter, 16000.0f);
-TxVoiceComp txVoiceComp(txVoiceFilter, 16000.0f);
-// High-pass ahead of the compressor so rumble does not steer its gain. Default cutoff below; console `txhpf <Hz>` (0 = off).
-#define TTWR_TX_HPF_HZ 250.0f
-TxVoiceHighPass txVoiceHpf(txVoiceComp, 16000.0f);
+#else
+VolumeMeter txVolumeMeter(txUpsample);
 #endif
 // The library decoder collects bytes into a 128-byte block and decodes each
 // full block. Its position in the block (current_byte) is never reset: end()
@@ -338,7 +244,7 @@ protected:
 
 TxAdpcmDecoder txAdpcmDecoder(AV_CODEC_ID_ADPCM_IMA_WAV, AUDIO_FRAME_BYTES);
 #ifdef BOARD_TTWR_REV21
-EncodedAudioStream txDecodeStream(&txVoiceHpf, &txAdpcmDecoder);
+EncodedAudioStream txDecodeStream(&txVoiceFilter, &txAdpcmDecoder);
 #else
 EncodedAudioStream txDecodeStream(&txVolumeMeter, &txAdpcmDecoder);
 #endif
@@ -597,15 +503,18 @@ bool initI2STx() {
   }
 #endif
   txUpsample.begin();
+#ifdef BOARD_TTWR_REV21
+  txVoicePreEmphasisEffect.configure();
+  txVoiceEffects.clear();
+  txVoiceEffects.addEffect(txVoicePreEmphasisEffect);
+  txVoiceEffects.begin(txAudioInfo);
+#endif
   txVolumeMeter.begin(txAudioInfo);
   if (!txDecodeStreamStarted) {
     txDecodeStream.begin(txAudioInfo);
     txDecodeStreamStarted = true;
   }
   i2s_zero_dma_buffer(I2S_NUM_0);
-#ifdef BOARD_TTWR_REV21
-  txPdmGate.reset();
-#endif
   // Start TX meter at full scale to match radio-style TX indication.
   // Subsequent audio frames update this to the measured TX audio level.
   updateTxAudioLevel(1.0f);
