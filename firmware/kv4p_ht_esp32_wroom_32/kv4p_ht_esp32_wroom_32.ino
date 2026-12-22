@@ -1557,7 +1557,7 @@ static bool ttwrTxCal(const char *kind, float peak, bool dry, bool noRf) {
   ttwrNoRf = false;
   float ms = (t1 - t0) / 1000.0f;
   Serial.printf("txcal sent: %u samples written in %.1f ms => effective TX sample rate %.2f kHz (nominal %.1f, I2S set to %u Hz)\r\n",
-                (unsigned)total, ms, total / ms, AUDIO_SAMPLE_RATE / 1000.0f, (unsigned)(ttwrTxRateHz ? ttwrTxRateHz : AUDIO_SAMPLE_RATE));
+                (unsigned)total, ms, total / ms, AUDIO_SAMPLE_RATE / 1000.0f, (unsigned)(ttwrTxRateHz && !ttwrTxExactClk ? ttwrTxRateHz : AUDIO_SAMPLE_RATE));
   return true;
 }
 
@@ -1643,6 +1643,18 @@ static void ttwrConExec(char *line) {
     // txrate <Hz> sets the TX I2S/PDM sample rate for the next key-down (0 = nominal). With no argument it shows it.
     if (arg) { long v = atol(arg); ttwrTxRateHz = (v >= 30000 && v <= 60000) ? (uint32_t)v : 0; }
     Serial.printf("txrate=%u Hz (0 = nominal %u)\r\n", (unsigned)ttwrTxRateHz, (unsigned)AUDIO_SAMPLE_RATE);
+    return;
+  }
+  if (cmd && !strcmp(cmd, "txclk")) {
+    // txclk [0|1]: 1 (default) = 48 kHz with the fractional divider written directly (D. Kaukov's method),
+    // 0 = request the compensated rate (txrate).
+    // Also prints the clock registers as they were at the end of the last transmission.
+    if (arg) ttwrTxExactClk = atoi(arg) != 0;
+    const TtwrTxClk &c = ttwrTxClkSeen;
+    Serial.printf("txclk=%d  last tx: valid=%d div_num=%lu x=%lu y=%lu z=%lu yn1=%lu fp=%lu fs=%lu osr2=%lu bck_div=%lu\r\n",
+                  (int)ttwrTxExactClk, (int)c.valid, (unsigned long)c.num, (unsigned long)c.x, (unsigned long)c.y,
+                  (unsigned long)c.z, (unsigned long)c.yn1, (unsigned long)c.fp, (unsigned long)c.fs,
+                  (unsigned long)c.osr2, (unsigned long)c.bck);
     return;
   }
   if (cmd && !strcmp(cmd, "txclip")) {

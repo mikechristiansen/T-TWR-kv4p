@@ -38,10 +38,11 @@ Audio sent from the app to the SA868 was grainy and noisy. Measured against an S
   about 4 dB more speech level for the same deviation, and loud syllables are no longer hard-clipped by the module.
 - **PDM silence gate**: the ESP32-S3's one-bit audio output is stopped while the voice is silent, which removes about 16 dB
   of idle hiss and the 1 kHz-family tones it makes. It leaves one short tick before the first word after a pause.
-- **TX clock correction** for the S3's PDM clock, and the module's transmit tail turned off.
+- **Exact 48 kHz TX audio clock**, using [Dmitry Kaukov's](https://github.com/dkaukov) method from his
+  [`feature/s3-idf4` branch](https://github.com/dkaukov/kv4p-ht/tree/feature/s3-idf4), and the module's transmit tail turned off.
 - **Quiet display while keyed**: the OLED redraw was audible on the air as a 4 Hz tick; the screen is now drawn once at key-down.
 
-All of it is adjustable from the USB console (`txhpf`, `txcomp`, `txgate`, `txlpf`, `txrate`) and measured with the built-in
+All of it is adjustable from the USB console (`txhpf`, `txcomp`, `txgate`, `txlpf`, `txclk`, `txrate`) and measured with the built-in
 `txcal` / `txclip` tools. A faint 10.9 kHz tone remains; it is in the module or board, not the audio path.
 
 ## Documentation
@@ -70,5 +71,6 @@ git clone https://github.com/simeneide/kv4p-ht reference/kv4p-ht-simeneide
 ## Credits and licence
 
 Based on the work of Vance Vagell (kv4p-ht), the PgPilot fork by simeneide, and LILYGO's
-T-TWR examples. This repository is licensed under the **GNU GPL v3** (see [`LICENSE`](LICENSE)),
+T-TWR examples. The ESP32-S3 PDM transmit clock setting is by Dmitry Kaukov
+([dkaukov](https://github.com/dkaukov/kv4p-ht/tree/feature/s3-idf4)). This repository is licensed under the **GNU GPL v3** (see [`LICENSE`](LICENSE)),
 the same licence as kv4p-ht. Not affiliated with or endorsed by the upstream authors or LILYGO.

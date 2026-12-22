@@ -23,6 +23,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <esp_task_wdt.h>
 #include <driver/gpio.h>
 #include <driver/i2s.h>
+#ifdef BOARD_TTWR_REV21
+#include <hal/misc.h>
+#include <soc/i2s_struct.h>
+#endif
 #include <AfskModulator.h>
 #include <FreeDv2400b.h>
 #ifdef BOARD_TTWR_REV21
@@ -166,9 +170,9 @@ private:
 };
 
 bool txStreamConfigured = false;
-// T-TWR (ESP32-S3): the PDM TX clock runs 13/12 (about 8.3%) faster than the requested rate: asking for 48000 Hz
-// plays at about 52 kHz (measured on the air and by timing the DMA writes). Requesting 48000 * 12/13 plays at 48 kHz.
-// Console `txrate <Hz>` overrides this for tuning; `txrate 0` = uncompensated (the requested rate as is).
+// T-TWR (ESP32-S3): IDF 4.4 gives PDM TX a whole-number MCLK divider, so asking for 48000 Hz plays at about 52 kHz.
+// The default fix is Dmitry Kaukov's (see applyS3PdmClockDivider below): keep 48 kHz and set the fractional divider.
+// The older workaround, requesting a lower rate (44308 Hz), is still available as `txclk 0`; `txrate` tunes it.
 #ifdef BOARD_TTWR_REV21
 #define TTWR_TX_RATE_DEFAULT_HZ 44308
 #else
@@ -507,6 +511,42 @@ I2sGuardHeap txKeyHeap = {};
 // What the installed TX driver took from the DMA heap (0 until one installs).
 uint32_t txDriverDmaBytes = 0;
 
+#ifdef BOARD_TTWR_REV21
+// Exact 48 kHz PDM clock. The method and register sequence are by Dmitry Kaukov (dkaukov), from
+// https://github.com/dkaukov/kv4p-ht/blob/feature/s3-idf4/microcontroller-src/kv4p_ht_esp32_wroom_32/txAudio.h
+// PDM TX needs MCLK = 48000 * 128 * 8 = 49.152 MHz; 160 MHz / 49.152 MHz = 3 + 49/192. IDF 4.4 drops the fraction, so
+// it is written to the divider registers directly, with the output stopped. This keeps the PDM upsampling ratio at
+// exactly 2, where requesting a lower rate makes it about 2.17. Console `txclk 0` selects the older method.
+bool ttwrTxExactClk = true;
+struct TtwrTxClk { uint32_t num, x, y, z, yn1, fp, fs, osr2, bck; bool valid; };
+TtwrTxClk ttwrTxClkSeen = {};
+
+static void applyS3PdmClockDivider() {
+  static constexpr uint32_t div = 3;
+  static constexpr uint32_t x = 192 / 49 - 1;
+  static constexpr uint32_t y = 192 % 49 + 1;
+  static constexpr uint32_t z = 49;
+  HAL_FORCE_MODIFY_U32_REG_FIELD(I2S0.tx_clkm_conf, tx_clkm_div_num, 2);
+  I2S0.tx_clkm_div_conf.tx_clkm_div_yn1 = 0;
+  I2S0.tx_clkm_div_conf.tx_clkm_div_y = 1;
+  I2S0.tx_clkm_div_conf.tx_clkm_div_z = 0;
+  I2S0.tx_clkm_div_conf.tx_clkm_div_x = 0;
+  I2S0.tx_clkm_div_conf.tx_clkm_div_yn1 = 0;
+  I2S0.tx_clkm_div_conf.tx_clkm_div_z = z;
+  I2S0.tx_clkm_div_conf.tx_clkm_div_y = y;
+  I2S0.tx_clkm_div_conf.tx_clkm_div_x = x;
+  HAL_FORCE_MODIFY_U32_REG_FIELD(I2S0.tx_clkm_conf, tx_clkm_div_num, div);
+}
+
+static void ttwrReadTxClk() {
+  ttwrTxClkSeen = { I2S0.tx_clkm_conf.tx_clkm_div_num, I2S0.tx_clkm_div_conf.tx_clkm_div_x,
+                    I2S0.tx_clkm_div_conf.tx_clkm_div_y, I2S0.tx_clkm_div_conf.tx_clkm_div_z,
+                    I2S0.tx_clkm_div_conf.tx_clkm_div_yn1, I2S0.tx_pcm2pdm_conf1.tx_pdm_fp,
+                    I2S0.tx_pcm2pdm_conf1.tx_pdm_fs, I2S0.tx_pcm2pdm_conf.tx_sinc_osr2,
+                    I2S0.tx_conf1.tx_bck_div_num, true };
+}
+#endif
+
 // Returns false, with nothing installed, when the TX driver could not be
 // installed (its DMA ring did not fit in the heap). The caller must not key.
 bool initI2STx() {
@@ -514,7 +554,7 @@ bool initI2STx() {
   auto config = out.defaultConfig(TX_MODE);
   config.copyFrom(txInfo);
 #ifdef BOARD_TTWR_REV21
-  if (ttwrTxRateHz) config.sample_rate = ttwrTxRateHz;
+  if (ttwrTxRateHz && !ttwrTxExactClk) config.sample_rate = ttwrTxRateHz;
 #endif
   config.pin_data = hw.pins.pinAudioOut;
 #ifdef BOARD_TTWR_REV21
@@ -550,6 +590,12 @@ bool initI2STx() {
   }
   uint32_t dmaFreeAfter = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_DMA);
   txDriverDmaBytes = txKeyHeap.dmaFree > dmaFreeAfter ? txKeyHeap.dmaFree - dmaFreeAfter : 0;
+#ifdef BOARD_TTWR_REV21
+  if (ttwrTxExactClk && i2s_stop(I2S_NUM_0) == ESP_OK) {
+    applyS3PdmClockDivider();
+    i2s_start(I2S_NUM_0);
+  }
+#endif
   txUpsample.begin();
   txVolumeMeter.begin(txAudioInfo);
   if (!txDecodeStreamStarted) {
@@ -569,6 +615,9 @@ bool initI2STx() {
 
 void endI2STx() {
   if (txStreamConfigured) {
+#ifdef BOARD_TTWR_REV21
+    ttwrReadTxClk();   // as it was at the end of the transmission, after any silence-gate stop/start
+#endif
     // Set pin to INPUT before stopping I2S to avoid end-of-TX click.
     // If left as output, the last PDM bit may hold the line high or low,
     // causing a DC step across the AC-coupling cap and producing a pop.

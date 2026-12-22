@@ -118,7 +118,8 @@ Open the USB serial port at 115200 baud in any terminal (`screen /dev/cu.usbmode
 | `aldo3 0\|1` | Amp fed by radio (0) or ESP (1) |
 | `tone <hz>\|off` | Test tone on the speaker (needs `aldo3 1`) |
 | `txgain <x>` | Scale TX audio from the app (default 1.0) |
-| `txrate [Hz]` | Show or set the TX audio clock request (default 44308 compensates the S3's PDM clock; resets on reboot) |
+| `txclk [0\|1]` | TX audio clock method: `1` (default) sets the S3's fractional divider for an exact 48 kHz (method by Dmitry Kaukov), `0` requests a lower rate instead. Also shows the clock registers from the last transmission |
+| `txrate [Hz]` | The rate requested when `txclk 0` is selected (default 44308; resets on reboot) |
 | `txhpf [Hz]` | TX high-pass ahead of the compressor, 60 to 1000 Hz, `0` = off (default 250) |
 | `txcomp [ceiling] [rmsRatio] [maxBoost]` | TX compressor and limiter; `txcomp 0` = off, `txcomp reset` clears the gain statistics (default ceiling 0.02) |
 | `txlpf [Hz]` | TX low-pass after the compressor, `0` = off (default off) |
